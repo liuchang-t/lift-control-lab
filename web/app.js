@@ -54,6 +54,15 @@ document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog));
 click('arm',async()=>{if(connection.mode==='real'&&!await ask('检查 / 恢复前确认','即将检查驱动参数；检查本身不启动运动。请确认现场可随时停止设备，再继续。'))return;await api('/api/arm',{hardware_confirmed:true});notify('检查通过。按上方恢复指引继续。');});
 click('stop',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'全局停止已发送并确认静止。':'停止请求已处理，请核对实际反馈。');});
 click('estop',async()=>{releaseAll(false);settleConfirmation(false);pendingFrame=null;$('writeConfirm').hidden=true;await control({action:'estop'});notify('软件急停已锁定。排查原因后点“检查 / 恢复”；位置未可信时还需回零。');});
+$('estopResetBtn').addEventListener('click',async()=>{
+  const btn=$('estopResetBtn');btn.disabled=true;$('estopError').textContent='';
+  try{
+    // 复位同时再下发一次软件急停并清指令，确保松开急停开关后不会续走。
+    await control({action:'reset_estop'});
+    notify('已复位。请恢复急停开关后点击“检查 / 恢复”。');
+  }catch(e){$('estopError').textContent='复位失败：'+e.message;}
+  finally{btn.disabled=false;refreshReadiness();}
+});
 click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;await control({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
 function operatorMessage(result){
   const d=result.status?.details||result.payload?.state||{},r=d.operator_result;
@@ -104,8 +113,7 @@ function renderPositioning(value){
 function render(value){
   // Device status and connection arrive in the same SSE snapshot; render them together.
   if(value.connection)renderConnection(value.connection);
-  live=value.status;const d=live.details||{},check=d.eeprom_check;
-  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
+  live=value.status;const d=live.details||{},check=d.eeprom_check;  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
   $('max').dataset.tip=`展开至设定高度 ${number(d.soft_upper_cm??config.soft_upper_cm,'cm')}。`;
   if(live.online&&d.di4_function===14&&d.di5_function===15&&[0,1].includes(d.di4_logic)&&[0,1].includes(d.di5_logic)&&d.upper_limit===false&&d.lower_limit===false&&lastNotice.includes('物理限位禁止该方向'))notify('');
   if(lastNotice.startsWith('正在回零')&&!['starting','homing'].includes(d.home_status))notify('');
@@ -128,7 +136,17 @@ function render(value){
   renderPositioning(d.positioning);
   renderConversion(d.unit_verification);
   renderForceInputs(d.force_inputs);
+  renderEstop(d);
   applyConnectionState();
+}
+function renderEstop(d){
+  const active=!!d.estop_active,latched=!!d.estop_latched,modal=$('estopModal');
+  modal.hidden=!(active||latched);
+  if(modal.hidden){$('estopError').textContent='';return;}
+  $('estopHint').textContent=active
+    ?'急停开关仍处于按下状态：请先恢复急停开关，再点击“复位设备”，然后点击“检查 / 恢复”以启用设备。'
+    :'运动指令已清空（速度/位置指令均已复位）。点击“复位设备”解除锁定，再“检查 / 恢复”后才会重新动作。';
+  $('estopResetBtn').disabled=!connection.connected;
 }
 function renderForceInputs(value){
   const v=value||{},fresh=connection.connected&&v.fresh,req=v.requested||{};

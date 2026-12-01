@@ -72,6 +72,13 @@ class Controller:
         self.position_last_raw = None
         self.position_connection = None
         self.pp_no_motion = False
+        # 硬件急停（DI6 = FunIN.34）
+        self.estop_active = False
+        self.estop_active_last = False
+        self.estop_latched = False
+        self._estop_clear_pending = False
+        self._estop_lock = asyncio.Lock()
+        self._estop_recover_at = 0.0
 
     def _clear_position_result(self):
         self.position_status='idle'
@@ -84,7 +91,8 @@ class Controller:
     async def start(self):
         if self.config.release_enable_s:
             self.trace.add('configuration_notice',message='release_enable_s仅保留兼容，候选实现不延时自动去使能，以免干预外部运动')
-        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog())]
+        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog()),
+                       asyncio.create_task(self._fast_estop_loop())]
 
     def _write_guard(self):
         issued = self.epoch
@@ -100,6 +108,91 @@ class Controller:
             raise MotionCancelled(self.fault or '请先点击检查 / 恢复')
         if epoch != self.epoch:
             raise MotionCancelled('启动已被停止或新控制意图取消')
+
+    async def _watch_estop(self, active):
+        """硬件急停 DI6(FunIN.34)：边沿触发，停止并清空运动指令。
+
+        上升沿和下降沿都立即下发“软件急停 + 清指令”：
+        - 按下：驱动器自己会停，但总线侧仍要清掉 PP 目标/控制字；
+        - 松开：驱动器可能恢复对内部已启动定位的执行，必须抢在它动作前清掉。
+        该方法可被主轮询和快速监视任务同时调用，靠 estop_active_last 去重。
+        """
+        if active is None:
+            return
+        active = bool(active)
+        self.estop_active = active
+        if active == self.estop_active_last:
+            return
+        self.estop_active_last = active          # 先置位，避免并发重复触发
+        if active:
+            self._estop_trip()
+            await self._send_estop_clear()
+        elif self.estop_latched:
+            await self._send_estop_clear()
+            # 松开急停后立刻恢复现场状态：清 Er.900、做一次 S-ON 使能/失能切换、
+            # 把 P03-07 恢复成 0。必须在用户按外部按钮之前完成，不能等“复位设备”。
+            await self._post_estop_recover()
+
+    async def _clear_estop_alarm(self):
+        """只清急停流程自身引起的报警（Er.900 / Er.121），其他报警不动。
+
+        507/511 切换会让驱动器在几十毫秒后报 Er.121，单次立即读会读到 0 而漏清，
+        所以这里读-写-复读最多 3 轮。
+        """
+        for attempt in range(3):
+            try:
+                raw = (await self.driver._read_words(0x0B22, 1))[0]
+                if (int(raw) & 0xFFFF) == 0:
+                    return
+                if (int(raw) & 0xFFFF) not in (0x900, 0x121):
+                    return
+                await self.driver.wire.write_register(0x0D01, 1)
+                await asyncio.sleep(.1)
+                words = await self.driver._read_words(0x0B22, 1)
+                self.trace.add('estop_alarm_reset', alarm=words[0], attempt=attempt + 1)
+                if (int(words[0]) & 0xFFFF) == 0:
+                    return
+            except Exception as exc:
+                self.trace.add('estop_alarm_reset_failed', error=str(exc) or type(exc).__name__)
+                return
+
+    async def _send_estop_clear(self):
+        """中止总线定位 + 清目标 + 清控制字。不写 P0D-11、不碰强制 DI。
+
+        现场实测数据（同一台驱动器、PP 上升中停车）：
+        - `P0D-08 = 512`（运动急停）→ 滑行约 0.45 cm，**不报警、不丢参考**；
+        - `P0D-08 = 256`（普通停止）→ 滑行约 1.73 cm。
+        所以这里用 512 中止定位，再用 `cancel_pp_target()` 把目标改到当前位置：
+        中止之后驱动器才接受目标改写，松开急停时剩余行程为 0。
+        """
+        try:
+            await self.driver.stop(True, lambda: None, global_stop=True)
+        except Exception as exc:
+            self.trace.add('estop_stop_failed', error=str(exc) or type(exc).__name__)
+        # 512 中止定位后驱动器才接受改目标，把剩余行程清零。
+        try:
+            await self.driver.cancel_pp_target()
+        except Exception as exc:
+            self.trace.add('estop_cancel_target_failed', error=str(exc) or type(exc).__name__)
+        try:
+            await self.driver.clear_motion_commands()
+            self._estop_clear_pending = False
+            self.trace.add('estop_commands_cleared')
+        except Exception as exc:
+            self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
+
+    def _estop_trip(self):
+        self.estop_latched = True
+        self._estop_clear_pending = True
+        self.armed = False
+        message = '设备已紧急停止（DI6）：请恢复急停开关，点击“复位设备”，再“检查 / 恢复”'
+        if self.mode or self.pending_stop:
+            self._stop_intent(emergency=True, reason='硬件急停（DI6）')
+        else:
+            self._retire_intent()
+            self.state = 'DISARMED'
+        self.fault = message
+        self.trace.add('estop_tripped', source='DI6')
 
     def _retire_intent(self):
         if self.intent:
@@ -185,6 +278,7 @@ class Controller:
         async with self._sample_lock:
             data = await self.driver.sample()
             now = time.monotonic()
+            await self._watch_estop(data.get('estop_active'))
             connection = self.driver.transport.epoch
             if connection != self.transport_epoch:
                 self.transport_epoch = connection
@@ -217,10 +311,94 @@ class Controller:
             self.sample,self.sample_at=data,now
             return data
 
+    async def reset_estop(self):
+        """复位“设备已紧急停止”：发软件急停、清指令、取消强制 DI、清 Er.900。
+
+        不使能、不启动运动；只有随后人工“检查 / 恢复”才允许动作。
+        """
+        async with self._sequence:
+            # 点击“复位设备”即再发一次软件急停并清空指令，防止松开急停开关后
+            # 驱动器内部残留的定位继续执行。
+            await self._send_estop_clear()
+            self.mode = self.direction = self.target_cm = None
+            self.pending_stop = False
+            self.stop_notice = ''
+            self._stop_sent_epoch = None
+            self.applied_speed = 0
+            self.estop_latched = False
+            self._estop_clear_pending = False
+            self.armed = False
+            self.fault = ''
+            self.state = 'DISARMED'
+            self.trace.add('estop_reset', still_active=bool(self.sample.get('estop_active')))
+        # 锁外执行：operator_write 会再取 _sequence，锁内调用会死锁。
+        await self._post_estop_recover()
+        return self.snapshot()
+
+    async def _post_estop_recover(self):
+        """急停恢复流程串行化。
+
+        reset_estop 与急停监视任务可能同时调用；两次 507/511 交错写入会把
+        驱动器内部 S-ON 状态写乱（日志实测：写入成对重复、序列交织），
+        之后按外部按钮就会被判 Er.121。这里加锁 + 1 秒去抖。
+        """
+        async with self._estop_lock:
+            now = time.monotonic()
+            if now - self._estop_recover_at < 1.0:
+                self.trace.add('estop_recover_skipped')
+                return
+            self._estop_recover_at = now
+            await self._do_estop_recover()
+
+    async def _do_estop_recover(self):
+        """恢复现场输入：取消强制 DI、恢复 DI3 极性、清除急停引起的报警。
+
+        - P0D-17=1 时物理 DI 全部被内部给定屏蔽；
+        - Er.900（DI 紧急刹车）未清时驱动器禁止使能；
+        - P03-07 被 PP/回零改成 1 时，外部按钮“按下反而失能”。
+
+        注意：这里**不再**做 507/511 的“强制使能→强制失能”切换。实测日志证明，
+        P0D-17 的翻转会让驱动器把 S-ON 端子判为“已变更但未断电生效”，直接产生
+        Er.121；而外部按钮失效的真实原因是 P0D-11 的 6~7 秒超时撤销，已由
+        快速循环里的 P0D-11=1 保活解决。
+        """
+        if self.estop_active:
+            return
+        try:
+            await self.driver.wire.write_register(0x0D11, 0)
+            await self.driver.read_force_inputs()
+            self.trace.add('estop_force_di_cleared')
+        except Exception as exc:
+            self.trace.add('estop_force_di_clear_failed', error=str(exc) or type(exc).__name__)
+        await self._restore_di3_polarity()
+        # 报警清除必须放在最后，而且必须重新读：
+        # 上面的 507/511 切换本身就可能让驱动器报 Er.121，用旧采样会漏掉。
+        await self._clear_estop_alarm()
+
+    async def _restore_di3_polarity(self):
+        """把 P03-07（DI3 极性）恢复成现场配置的 0（低电平有效）。
+
+        PP / 回零在启动前会把 P03-07 写成 1（当作软件使能），正常收尾会写回 0；
+        但急停、异常中断等路径会跳过收尾，极性就停在 1，导致外部按钮“按下反而失能”
+        并报 Er.121。这里在复位/检查时兜底写回 0。
+        """
+        try:
+            current = (await self.driver._read_words(0x0307, 1))[0]
+            if current == 0:
+                return
+            await self.driver.wire.write_register(0x0307, 0)
+            self.trace.add('di3_polarity_restored', was=current)
+        except Exception as exc:
+            self.trace.add('di3_polarity_restore_failed', error=str(exc) or type(exc).__name__)
+
     async def arm(self, hardware_confirmed=False):
         async with self._sequence:
             if self.pending_stop or self.mode is not None:
                 raise LabError('运动中或停止未确认，不能允许控制')
+            if self.sample.get('estop_active'):
+                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
+            if self.estop_latched:
+                raise LabError('急停未复位：请先点击“复位设备”')
             self.armed=False
             self.epoch+=1
             issued=self.epoch
@@ -241,6 +419,22 @@ class Controller:
             await self.observe()
             if issued!=self.epoch or self.pending_stop:
                 raise LabError('允许控制已被停止/连接变化取消')
+            if self.sample.get('estop_active'):
+                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
+            if self.estop_latched:
+                raise LabError('急停未复位：请先点击“复位设备”')
+            # 恢复运动指令通道：清停止字、取消强制 DI。
+            # **不写 P0D-11**：实测任何一次写入都会让驱动器挂起 JOG 使能请求，
+            # 之后按外部按钮被判 Er.121（现场第 5 步复现）。
+            try:
+                await self.driver.wire.write_register(0x0D08, 0)
+                if self.driver.force_status().get('selection', 0) != 0:
+                    await self.driver.wire.write_register(0x0D11, 0)
+                    await self.driver.read_force_inputs()
+                await self._restore_di3_polarity()
+                self.trace.add('arm_normalized_motion_path')
+            except Exception as exc:
+                self.trace.add('arm_normalize_failed', error=str(exc) or type(exc).__name__)
             self.armed,self.fault,self.emergency=True,'',False
 
             self.state='IDLE'
@@ -257,6 +451,8 @@ class Controller:
                     raise MotionCancelled('旧停止请求已被新手动指令或控制意图取消')
             try:
                 if self._stop_sent_epoch!=issued:
+                    # 急停用 512 中止定位（实测不报警、不丢参考，滑行约 0.45cm）；
+                    # 普通停止保持 256。
                     if self._global_stop:
                         await self.driver.stop(self.emergency, checkpoint, global_stop=True)
                     else:
@@ -267,16 +463,34 @@ class Controller:
             except MotionCancelled:
                 return not self.pending_stop
             ack_only=self.driver.jog_context and not self._global_stop and self.sample.get('alarm_code')!=0x601
+            estop_stop=bool(self.emergency or self.estop_latched)
+            moving_now=False
             if not ack_only:
                 first=await self.observe()
                 await asyncio.sleep(.06)
                 second=await self.observe()
-                if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
+                moving_now=(abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1
+                            or abs(first['position_feedback']-second['position_feedback'])>20)
+                # 急停不走“等待静止”重试：驱动器自身已接管停车，卡在这里会让界面一直
+                # 停在“停止确认中”，而杆还在走。
+                if moving_now and not estop_stop:
                     return False
             if issued!=self.epoch:
                 return False
             defer_home_fault=(not ack_only and (first['alarm_code']==0x601 or second['alarm_code']==0x601))
-            if not ack_only and not defer_home_fault:
+            if estop_stop:
+                # 急停：只清运动指令，绝不做强制 DI 使能/失能收尾。
+                # 收尾里的 P0D-18=507 会屏蔽物理急停输入并强制使能，导致急停后电机
+                # 重新上电、PP 指令续走。
+                try:
+                    await self.driver.clear_motion_commands(checkpoint)
+                    self._estop_clear_pending=False
+                    self.trace.add('estop_commands_cleared')
+                except Exception as exc:
+                    self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
+                if moving_now:
+                    self.fault=(self.fault or '急停已触发')+'；急停指令已发送，但反馈仍有运动，请立即检查'
+            elif not ack_only and not defer_home_fault:
                 try:
                     cleaned=await self.driver.release_bus_enable(checkpoint)
                     checkpoint()
@@ -308,6 +522,14 @@ class Controller:
             self.mode=self.direction=self.target_cm=None
             self.applied_speed=0
             self.stop_at=time.monotonic()
+            if self.estop_latched and self._estop_clear_pending:
+                # 急停后清空运动指令，确保恢复使能/松开急停后不会续走。
+                try:
+                    await self.driver.clear_motion_commands()
+                    self._estop_clear_pending=False
+                    self.trace.add('estop_commands_cleared')
+                except Exception as exc:
+                    self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
             self.state='FAULT' if self.fault else ('IDLE' if self.armed else 'DISARMED')
             self.trace.add('stop_acknowledged' if ack_only else 'stop_confirmed')
             return True
@@ -583,6 +805,8 @@ class Controller:
 
     async def command(self, command):
         action=command.get('action')
+        if action=='reset_estop':
+            return await self.reset_estop()
         if action in ('servo_p03_enable','servo_p03_disable'):
             return await self.operator_write(action,0x0307,1 if action=='servo_p03_enable' else 0,0x0307)
         if action in ('servo_enable','servo_disable'):
@@ -847,6 +1071,13 @@ class Controller:
                     await self._monitor_home(data)
                 elif self.state=='MOVING':
                     await self._monitor_motion(data)
+                if self.estop_latched and self._estop_clear_pending and not self.pending_stop:
+                    try:
+                        await self.driver.clear_motion_commands()
+                        self._estop_clear_pending = False
+                        self.trace.add('estop_commands_cleared')
+                    except Exception as exc:
+                        self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
                 if not self.pending_stop and not getattr(self,'manual_active',False) and not self._sequence.locked():
                     async with self._sequence:
                         issued=self.epoch
@@ -889,6 +1120,26 @@ class Controller:
                         self._stop_wait_error(exc)
             await asyncio.sleep(.05)
 
+    async def _fast_estop_loop(self):
+        """快速监视 DI6：主轮询 (poll_s=0.2s) 太慢，松开急停的瞬间驱动器会先恢复
+        对内部定位的执行，必须用更短的周期把 512/清指令压进去。"""
+        while not self._closed:
+            try:
+                fn = self.sample.get('di6_function')
+                logic = self.sample.get('di6_logic')
+                if fn == 34 and logic in (0, 1):
+                    monitor = (await self.driver.wire.read_registers(0x0B03, 1))[0]
+                    level = (int(monitor) >> 5) & 1
+                    active = (level == 1) if logic == 1 else (level == 0)
+                    await self._watch_estop(active)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            # 急停锁存/按下期间最快；运动中次之；空闲时降低总线占用。
+            await asyncio.sleep(.03 if (self.estop_latched or self.estop_active)
+                                else (.05 if self.mode else .2))
+
     def snapshot(self):
         data=dict(self.sample)
         data['eeprom_check']=self.driver.eeprom_status()
@@ -929,6 +1180,7 @@ class Controller:
             target_height=None if self.target_cm is None else self.target_cm/self.config.travel_cm*100,
             speeds=speeds,applied_speed_pr_s=self.applied_speed,command_speed_cm_s=self.config.cm(self.applied_speed),
             position_trusted=self.trusted,zero_pulse=self.zero,armed=self.armed,pending_stop=self.pending_stop,
+            estop_latched=self.estop_latched,estop_active=self.estop_active,
             intent_id=self.intent,epoch=self.epoch,faults=[x for x in (self.fault,self.storage_error) if x],
             travel_height_cm=self.config.travel_cm,base_height_cm=self.config.base_cm,
             soft_lower_cm=self.config.soft_lower_cm,soft_upper_cm=self.config.soft_upper_cm,

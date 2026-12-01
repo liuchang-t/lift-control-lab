@@ -85,7 +85,7 @@ def describe(raw):
     code, encoding = raw, 'exact'
     # Preserve original evidence; never strip arbitrary leading nibbles.
     aliases = {0x6B00:0xB00, 0x6620:0x620, 0xE950:0x950, 0xE952:0x952}
-    verified_aliases = {0xE601:0x601, 0x6121:0x121}
+    verified_aliases = {0xE601:0x601, 0x6121:0x121, 0xE900:0x900}
     if raw in verified_aliases:
         code, encoding = verified_aliases[raw], 'field_observed_alias'
     elif raw in aliases:

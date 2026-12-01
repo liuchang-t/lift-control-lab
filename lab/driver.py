@@ -351,6 +351,13 @@ class Driver:
         value['alarm_text'] = value['alarm']['text']
         di3=await self._read_words(0x0306,2)
         value['di3_function'],value['di3_logic']=di3
+        di6=await self._read_words(0x030C,2)
+        value['di6_function'],value['di6_logic']=di6
+        # DI6 = FunIN.34 紧急停机（硬件急停按钮）
+        value['estop_active'] = bool(
+            value['di6_function'] == 34
+            and value['di6_logic'] in (0, 1)
+            and di_input_active(value['di_monitor'], 5, value['di6_logic']))
         value['home_attained'] = bool(value['status_word'] & 8)
         value['upper_limit'] = value['di4_function'] == 14 and di_input_active(value['di_monitor'], 3, value['di4_logic'])
         value['lower_limit'] = value['di5_function'] == 15 and di_input_active(value['di_monitor'], 4, value['di5_logic'])
@@ -806,12 +813,15 @@ class Driver:
                 errors.append(exc)
         if self.jog_context:
             checkpoint()
-            keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
-            try:
-                await self.jog_command(65 if emergency or not keep_enabled else 1, checkpoint)
-                self.jog_running=False
-            except Exception as exc:
-                errors.append(exc)
+            # 急停时**不写 P0D-11**：现场实测表明写 1 或 65 都会让驱动器挂起
+            # JOG 使能请求，之后外部按钮被判 Er.121。停总线用 P0D-08 已足够。
+            if not (emergency or global_stop):
+                keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
+                try:
+                    await self.jog_command(1 if keep_enabled else 65, checkpoint)
+                except Exception as exc:
+                    errors.append(exc)
+            self.jog_running=False
         if errors:
             raise errors[0]
 
@@ -821,6 +831,40 @@ class Driver:
         checkpoint()
         await self.jog_command(65, checkpoint)
         self.jog_running=False
+
+    async def cancel_pp_target(self, checkpoint=lambda:None):
+        """把 PP 目标改成当前位置，消掉剩余行程。
+
+        现场现象：急停只能发 256（普通停止，512 会让 PP 报 Er.601），
+        而 256 按减速曲线停车，松开急停后杆仍会继续走 1~2 cm。
+        把目标写成当前位置后，驱动器即使重新使能也没有剩余行程可走。
+
+        只写目标寄存器 0x100E（对应 P10-14），不动模式/速度/使能。
+        """
+        words = await self._read_words(0x0B07, 2)      # 当前位置反馈（双字）
+        checkpoint()
+        current = registers_to_int32_le_word(words)
+        await self._write_int32(0x100E, current)
+        self.transport.trace.add('pp_target_cancelled', position=current)
+
+    async def clear_motion_commands(self, checkpoint=lambda:None):
+        """急停后清空总线运动指令，确保恢复使能后不会续走。
+
+        只写 P0D-08（256 停止 -> 0 复位）。
+
+        **不写 P0D-11**：现场实测（同一台驱动器、同一接线）证明，
+        工具一旦往 P0D-11 写值（无论是 1 还是 65），驱动器就会挂起一个
+        “JOG 使能请求”，此后按外部按钮时 S-ON 与方向同时到达，会被判
+        Er.121 伺服ON指令无效；不写 P0D-11 的版本按钮完全正常。
+        P0D-11 读回始终是 0，说明驱动器本就不需要这条请求。
+        """
+        await self.wire.write_register(0x0D08, 256)
+        checkpoint()
+        await self.wire.write_register(0x0D08, 0)
+        checkpoint()
+        self.jog_running=False
+        self.jog_context=False
+        self.jog_enable_epoch=None
 
     async def speed(self, mode, speed):
         if mode == 'pv':

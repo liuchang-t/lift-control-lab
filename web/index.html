@@ -26,6 +26,15 @@
 </main>
 <section id="configPanel" class="config-panel" hidden aria-label="调试参数"><div class="heading"><h2>调试参数</h2><button id="closeConfig">关闭</button></div><fieldset><legend>网络串口服务器 · TCP透传</legend><p id="connectionCurrent" class="muted"></p><div class="connection-grid"><label>IP / 主机名<input id="connectionHost" aria-label="串口服务器IP或主机名"></label><label>TCP端口<input id="connectionPort" type="number" aria-label="串口服务器TCP端口"></label><label>从站地址<input id="connectionSlave" type="number" aria-label="驱动器从站地址"></label><label>超时（秒）<input id="connectionTimeout" type="number" step="0.1" aria-label="通信超时秒"></label></div><button id="saveConnection">保存连接参数</button><p id="connectionNotice" class="muted">保存仅更新下次连接参数，不切换当前连接。断开后点“连接”生效，无需重启。波特率、校验位和停止位在串口服务器端配置。</p></fieldset><p class="muted">速度上下限 Pr/s；高度 cm；PP加减速度 cm/s²。</p><fieldset><legend>模式17回零参数</legend><div class="connection-grid"><label>搜索速度 · P10-36（cm/s）<input id="home_speed_cm_s" type="number" min="0" step="any" placeholder="沿用驱动器当前值" data-tip="第一段搜索负限位的速度。保存后在下次回零准备阶段写入并读回。"></label><label>爬行／查询速度 · P10-38（cm/s）<input id="home_creep_speed_cm_s" type="number" min="0" step="any" placeholder="沿用驱动器当前值"></label><label>回零加减速度 · P10-40（cm/s²）<input id="home_acceleration_cm_s2" type="number" min="0" step="any" placeholder="沿用驱动器当前值" data-tip="手册定义为回零加减速度，不是加速时间。"></label></div><p class="muted">留空沿用驱动器值；保存不写设备，下次回零生效。</p></fieldset><textarea id="config" spellcheck="false" aria-label="调试参数JSON"></textarea><button id="saveConfig">保存调试参数</button></section>
 <div id="confirmPanel" class="confirm-panel" hidden role="dialog" aria-modal="false" aria-label="操作确认"><strong id="confirmTitle"></strong><p id="confirmText"></p><div class="row"><button id="confirmYes">确认执行</button><button id="confirmNo">取消</button></div></div>
+<div id="estopModal" class="estop-modal" hidden role="alertdialog" aria-modal="true" aria-labelledby="estopTitle" aria-describedby="estopText">
+  <div class="estop-card">
+    <h2 id="estopTitle">设备已紧急停止</h2>
+    <p id="estopText">设备已紧急停止，请恢复急停开关，点击“复位设备”，再点击“检查 / 恢复”以启用设备。</p>
+    <p id="estopHint" class="muted"></p>
+    <p id="estopError" class="estop-error" role="alert"></p>
+    <button id="estopResetBtn">复位设备</button>
+  </div>
+</div>
 <div id="tooltip" role="tooltip" hidden></div><script src="/log-buffer.js"></script><script src="/app.js"></script></body></html>
 
 

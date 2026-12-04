@@ -102,7 +102,7 @@ class MechanicalConfigurationTests(unittest.IsolatedAsyncioTestCase):
                     await service.update_config({'cm_per_rev':.7})
                     self.assertEqual(service.controller.speeds,speeds)
                     self.assertFalse(service.controller.armed)
-                    self.assertFalse(service.controller.trusted)
+                    self.assertTrue(service.controller.trusted)
                     self.assertEqual(service.config.pulse(10),round(old_pulse/2))
                     self.assertEqual(service.config.speed_pr(speeds['pp'],'pp'),15000)
                     self.assertEqual(service.controller.driver.unit_status()['mechanical_cm_per_rev'],.7)

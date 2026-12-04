@@ -68,7 +68,10 @@ _WARNINGS = [
 ('980','编码器内部故障',True,30,'联系厂家检查编码器，维护后重新回零。'),
 ('A40','内部故障',True,30,'检查电机自学习、编码器线缆及类型；不自动自学习。'),
 ]
-REFERENCE_LOSS = {int(x,16) for x in ['122','136','208','234','410','430','601','730','731','733','735','740','A33','A34','A35','B00','B03','D10','980','A40']}
+# Fault categories are not a drive reference-validity flag. Only explicit
+# multi-turn count errors imply the prior coordinate is no longer usable.
+REFERENCE_LOSS = {0x733, 0x735}
+REFERENCE_SUSPECT = {0x136, 0x740, 0xA33, 0xA34, 0xA35, 0x980}
 CATALOG = {}
 for category, rows in [('fault', _FAULTS), ('warning', _WARNINGS)]:
     for code, name, reset, page, advice in rows:
@@ -76,7 +79,7 @@ for category, rows in [('fault', _FAULTS), ('warning', _WARNINGS)]:
         CATALOG[number] = dict(code=number, text='Er.'+code, name=name, manual_category=category,
             manual_resettable=reset, source_pdf_page=page, advice=advice,
             reset_allowed=True,
-            reference_lost=number in REFERENCE_LOSS,
+            reference_lost=number in REFERENCE_LOSS, reference_suspect=number in REFERENCE_SUSPECT,
             policy='operator_decides')
 
 
@@ -85,7 +88,7 @@ def describe(raw):
     code, encoding = raw, 'exact'
     # Preserve original evidence; never strip arbitrary leading nibbles.
     aliases = {0x6B00:0xB00, 0x6620:0x620, 0xE950:0x950, 0xE952:0x952}
-    verified_aliases = {0xE601:0x601, 0x6121:0x121}
+    verified_aliases = {0xE601:0x601, 0x6121:0x121, 0xE900:0x900}
     if raw in verified_aliases:
         code, encoding = verified_aliases[raw], 'field_observed_alias'
     elif raw in aliases:
@@ -97,6 +100,7 @@ def describe(raw):
         result = dict(CATALOG.get(code, dict(code=code,text='Er.%X'%code,name='未识别报警',
             manual_category='unknown',manual_resettable=None,reset_allowed=True,reference_lost=False,
             policy='operator_decides',advice='含义及复位能力尚未确认；保留原始码，由操作者判断。可人工尝试复位，以实际读回判断结果，不自动复位。')))
+    result.setdefault('reference_suspect',False)
     result.update(raw_code=raw,raw_hex='0x%04X'%raw,encoding=encoding)
     return result
 

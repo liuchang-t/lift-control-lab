@@ -172,7 +172,7 @@ class ManualBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['write'])
         self.assertFalse(self.service.manual_active)
 
-    async def test_manual_sequence_and_exit_require_recheck_and_home(self):
+    async def test_manual_sequence_and_exit_require_recheck_but_preserve_reference(self):
         await self.ctrl.arm()
         self.ctrl.trusted=True
         await self.send(6,0x0D12,507)
@@ -181,14 +181,14 @@ class ManualBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sim.motion,'up')
         self.assertEqual(self.ctrl.epoch,epoch)
         self.assertFalse(self.ctrl.armed)
-        self.assertFalse(self.ctrl.trusted)
+        self.assertTrue(self.ctrl.trusted)
         with self.assertRaises(LabError):
             await self.service.request('POST','/api/control',{'action':'up','intent_id':'bad'},self.headers)
         await self.service.request('POST','/api/manual/exit',{},self.headers)
         self.assertIsNone(self.sim.motion)
         self.assertFalse(self.service.manual_active)
         self.assertFalse(self.ctrl.armed)
-        self.assertFalse(self.ctrl.trusted)
+        self.assertTrue(self.ctrl.trusted)
 
     async def test_manual_eeprom_write_only_when_explicit(self):
         await self.send(6,0x0C0D,1)

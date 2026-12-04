@@ -80,6 +80,7 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         await self.prepared()
         self.ctrl.mode = 'home'
         self.ctrl.home_status = 'homing'
+        self.ctrl.home_triggered = True
         await self.ctrl.stop()
         self.assertFalse(self.ctrl.trusted)
         self.assertEqual(self.ctrl.home_status, 'cancelled')

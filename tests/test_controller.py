@@ -20,7 +20,8 @@ async def until(predicate,timeout=5):
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory()
-        self.cfg=Config(mode='sim', state_file=str(Path(self.temp.name)/'zero.json'),soft_lower_cm=0,poll_s=.02,deadman_s=.3,startup_grace_s=.15,stall_s=.1,stop_timeout_s=.3,bridge_enabled=True,bridge_token='test')
+        # Hold timing has dedicated tests; this suite exercises control semantics.
+        self.cfg=Config(mode='sim', home_enable_hold_s=0, home_disable_hold_s=0, state_file=str(Path(self.temp.name)/'zero.json'),soft_lower_cm=0,poll_s=.02,deadman_s=.3,startup_grace_s=.15,stall_s=.1,stop_timeout_s=.3,bridge_enabled=True,bridge_token='test')
         self.service=Service(self.cfg)
         self.ctrl=self.service.controller
         self.sim=self.service.transport

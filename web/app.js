@@ -54,6 +54,15 @@ document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog));
 click('arm',async()=>{if(connection.mode==='real'&&!await ask('检查 / 恢复前确认','即将检查驱动参数；检查本身不启动运动。请确认现场可随时停止设备，再继续。'))return;await api('/api/arm',{hardware_confirmed:true});notify('检查通过。按上方恢复指引继续。');});
 click('stop',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'全局停止已发送并确认静止。':'停止请求已处理，请核对实际反馈。');});
 click('estop',async()=>{releaseAll(false);settleConfirmation(false);pendingFrame=null;$('writeConfirm').hidden=true;await control({action:'estop'});notify('软件急停已锁定。排查原因后点“检查 / 恢复”；位置未可信时还需回零。');});
+$('estopResetBtn').addEventListener('click',async()=>{
+  const btn=$('estopResetBtn');btn.disabled=true;$('estopError').textContent='';
+  try{
+    // 复位同时再下发一次软件急停并清指令，确保松开急停开关后不会续走。
+    await control({action:'reset_estop'});
+    notify('急停锁存已解除；点击“检查 / 恢复”后可发起新动作。');
+  }catch(e){$('estopError').textContent='复位失败：'+e.message;}
+  finally{btn.disabled=false;refreshReadiness();}
+});
 click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;await control({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
 function operatorMessage(result){
   const d=result.status?.details||result.payload?.state||{},r=d.operator_result;
@@ -104,8 +113,7 @@ function renderPositioning(value){
 function render(value){
   // Device status and connection arrive in the same SSE snapshot; render them together.
   if(value.connection)renderConnection(value.connection);
-  live=value.status;const d=live.details||{},check=d.eeprom_check;
-  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
+  live=value.status;const d=live.details||{},check=d.eeprom_check;  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
   $('max').dataset.tip=`展开至设定高度 ${number(d.soft_upper_cm??config.soft_upper_cm,'cm')}。`;
   if(live.online&&d.di4_function===14&&d.di5_function===15&&[0,1].includes(d.di4_logic)&&[0,1].includes(d.di5_logic)&&d.upper_limit===false&&d.lower_limit===false&&lastNotice.includes('物理限位禁止该方向'))notify('');
   if(lastNotice.startsWith('正在回零')&&!['starting','homing'].includes(d.home_status))notify('');
@@ -115,7 +123,7 @@ function render(value){
   const states={DISARMED:'待检查',IDLE:'静止',MOVING:'运动中',HOMING:'回零中',STARTING:'准备启动',STOPPING:'停止确认中',FAULT:'故障锁定',MOTION_UNKNOWN:'运动状态未知',MANUAL:'手动接管',MANUAL_LOCKED:'手动通信异常'};
   const stateLabel=d.motion_notice?d.motion_notice:d.stop_confirmation==='ack'&&d.state==='IDLE'?'停止指令已应答'+(d.observed_motion?' · 反馈仍有运动':''):d.untracked_motion?'外部/未跟踪运动':states[d.state]||d.state||d.motion||'未知';
   $('state').dataset.tip=d.motion_advice||(d.stop_confirmation==='ack'&&d.state==='IDLE'?'停止命令已应答；当前转速见状态栏。':d.untracked_motion?'反馈显示设备在运动，当前无控制台运动任务。':'');
-  $('state').textContent=`${stateLabel} · ${d.position_trusted?'位置可信':'位置未可信'} · ${d.armed?'已检查':'待检查'}`;
+  $('state').textContent=`${stateLabel} · ${d.position_trusted?'位置可信':d.position_reference?.pending_verification?'参考保留·待核验':'位置未可信'} · ${d.armed?'已检查':'待检查'}`;
   const homes={not_homed:'未回零',complete:'回零完成',cancelled:'回零已取消',failed:'回零失败',running:'回零中',starting:'回零准备中',homing:'回零中'};$('homeStatus').textContent=baseline()?'基线无回零':({preparing:'准备参数与使能给定',seeking_lower:'寻找下限位',leaving_lower:'脱离下限位',settling:'核对回零完成与静止'})[d.home_phase]||homes[d.home_status]||d.home_status||'未回零';
   $('sensors').dataset.tip='P0B-02按16位有符号原码显示；百分比倍率待核实，原始十六进制见寄存器表。';
   $('sensors').textContent=`上限 ${d.upper_limit===undefined?'未知':d.upper_limit?'触发':'正常'} / 下限 ${d.lower_limit===undefined?'未知':d.lower_limit?'触发':'正常'} · 负载原码 ${d.load_signed??'—'} · ${ageSeconds(d.observed_age_s)}前`;
@@ -128,7 +136,22 @@ function render(value){
   renderPositioning(d.positioning);
   renderConversion(d.unit_verification);
   renderForceInputs(d.force_inputs);
+  renderEstop(d);
   applyConnectionState();
+}
+function renderEstop(d){
+  const active=!!d.estop_active,latched=!!d.estop_latched;
+  const cleanup=d.estop_cleanup||{},recovery=d.estop_recovery||{};
+  $('estopTitle').textContent=!connection.connected?'硬件急停：未连接':active?'硬件急停：已按下':latched?'硬件急停：开关已解除，锁存待解除':'硬件急停：未触发';
+  const parts=[];
+  if(cleanup.pending)parts.push('运动指令清理待完成');
+  if(recovery.state==='pending')parts.push('正在恢复并复位报警');
+  if(recovery.state==='complete')parts.push(recovery.alarm_after===0?'故障复位后报警为0':typeof recovery.alarm_after==='number'?'复位后读到报警 0x'+recovery.alarm_after.toString(16).toUpperCase():'故障复位结果待读取');
+  if(active)parts.push('先解除急停开关');
+  else if(latched&&!cleanup.pending&&recovery.state!=='pending')parts.push('解除急停锁存后，检查 / 恢复');
+  $('estopHint').textContent=parts.join('；');
+  $('estopError').textContent=[cleanup.error,recovery.error].filter(Boolean).join('；');
+  $('estopResetBtn').disabled=!connection.connected||active||!latched;
 }
 function renderForceInputs(value){
   const v=value||{},fresh=connection.connected&&v.fresh,req=v.requested||{};
@@ -312,7 +335,7 @@ function applyConnectionState(){
     renderForceInputs(null);
     $('mode').textContent=(connection.mode==='real'?'真实设备':'模拟')+' · 未连接';
     for(const id of ['height','rpm','speedApplied'])$(id).textContent='—';
-    $('online').textContent='未连接';$('state').textContent='未连接 · 待检查';$('homeStatus').textContent='连接后重新建立位置参考';
+    $('online').textContent='未连接';$('state').textContent='未连接 · 待检查';$('homeStatus').textContent='连接后核对位置参考';
     $('sensors').dataset.tip='P0B-02按16位有符号原码显示；百分比倍率待核实，原始十六进制见寄存器表。';
   $('sensors').textContent='无实时反馈';$('eeprom').textContent='P0C-13 未读取';$('eeprom').dataset.status='unknown';$('eeprom').dataset.tip='连接后读取当前值。断开期间不显示旧值为实时值。';
     $('conversionStatus').textContent='未连接 · 换算未确认';$('conversionStatus').dataset.status='unknown';

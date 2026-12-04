@@ -221,6 +221,9 @@ class Simulator:
             di &= ~(1 << 4)
         if self.physical >= self.upper_switch-1:
             di &= ~(1 << 3)
+        # 测试用：estop_low=True 模拟 DI6 被拉到 0V（低电平有效 = 急停按下）
+        if getattr(self, 'estop_low', False):
+            di &= ~(1 << 5)
         # Observed hardware input-monitor behavior under forced DI.
         self.regs[0x0B03] = self.regs[0x0D12] if self.regs[0x0D11] in (1,3) else di
 

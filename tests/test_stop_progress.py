@@ -58,10 +58,12 @@ class StopProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.driver.stop.await_count,1)
         self.assertEqual(self.c.fault,'')
 
-    async def test_communication_failure_still_invalidates_reference(self):
+    async def test_communication_failure_retains_reference_pending_verification(self):
         self.c.driver.stop.side_effect=ConnectionError('offline')
         with self.assertRaises(LabError):await self.c.stop()
         self.assertFalse(self.c.trusted)
+        self.assertTrue(self.c.reference.established)
+        self.assertTrue(self.c.reference.pending)
         self.assertFalse(self.c.armed)
         self.assertTrue(self.c.pending_stop)
         self.assertEqual(self.c.state,'MOTION_UNKNOWN')

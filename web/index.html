@@ -8,6 +8,10 @@
   <div class="status-line"><span id="sensors">等待读取</span><span id="limitsInfo" data-tip="软件上下限应位于限位开关范围内，限位开关范围应位于机械极限内。驱动器自身软限位行为待实机验证。">软件范围 —</span><span id="eeprom" role="status" aria-live="polite">P0C-13 —</span></div>
 </section>
 <section class="guidance" aria-label="操作条件与恢复指引" aria-live="polite"><div class="guidance-main"><strong id="guideSummary">正在检查操作条件</strong><span id="guideSteps"></span><div id="guideActions" class="row"></div></div><div id="conditions" class="conditions"></div><div id="rejection" role="alert" hidden></div><div id="fault" hidden></div></section>
+<section id="estopModal" class="estop-status" role="status" aria-label="硬件急停状态">
+  <div class="estop-copy"><strong id="estopTitle">硬件急停：未触发</strong><span id="estopHint"></span><span id="estopError" class="estop-error"></span></div>
+  <button id="estopResetBtn" disabled>解除急停锁存</button>
+</section>
 <main>
   <section class="panel controls"><div class="heading"><h2>运动与恢复</h2></div><div class="panel-body">
     <div class="row"><button id="arm" data-tip="检查驱动参数、报警及保护条件；通过后解除软件运动锁定，不启动运动。">检查 / 恢复</button></div>

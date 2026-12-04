@@ -15,8 +15,9 @@ from .legacy import Legacy
 from .model import Config, LabError, atomic_json_write, ROOT
 from .transport import Simulator, TcpTransport, Trace
 from .manual_bus import parse_frame, validate_response
-from .registers import CATALOG, REFRESH_GROUPS
+from .registers import CATALOG, REFRESH_GROUPS, REFERENCE_ADDRESSES
 from .readiness import build_readiness
+from .reference import reference_write_reason
 from baseline.lift_modbus import build_read_holding_registers, parse_read_holding_registers
 
 
@@ -38,6 +39,7 @@ class Service:
         self.connected=False
         self.connection_state="disconnected"
         self.connection_error=""
+        self._reference_evidence=None
 
     async def start(self):
         if self.config.implementation=='candidate':
@@ -115,7 +117,8 @@ class Service:
         self.connection_state='disconnecting'
         self.connection_error=''
         if self.config.implementation=='candidate':
-            ctrl.armed=ctrl.trusted=False
+            ctrl.armed=False
+            ctrl.reference.require_verification('连接已断开，等待当前反馈及坐标参数核验')
             ctrl.epoch+=1
             ctrl._retire_intent()
         self._lock_manual('正在断开连接，取消手动写入',request_stop=False)
@@ -130,12 +133,19 @@ class Service:
                     if ctrl.pending_stop:
                         raise LabError('停止仍待确认，未断开连接',503)
                     await ctrl.close(stop=False)
+                    # Keep coordinate evidence separately from disconnected UI
+                    # caches; a later explicit connect must still detect reset.
+                    self._reference_evidence=dict(
+                        target=tuple(getattr(self.config,key) for key in ('mode','host','port','slave_id')),
+                        reference=ctrl.reference,zero=ctrl.zero,home_status=ctrl.home_status,
+                        last_raw=ctrl.last_raw,last_raw_at=ctrl.last_raw_at,
+                        sample_at=ctrl.sample_at,sample=dict(ctrl.sample),
+                        expected_words=dict(ctrl.driver.expected_words))
                     ctrl.sample={}
                     ctrl.sample_at=ctrl.last_raw_at=0
                     ctrl.last_raw=None
-                    ctrl.armed=ctrl.trusted=False
+                    ctrl.armed=False
                     ctrl.mode=ctrl.direction=ctrl.target_cm=None
-                    ctrl.home_status='not_homed'
                     ctrl.driver.parameters={}
                     ctrl.driver.invalidate_parameters()
                     ctrl.driver._eeprom_at=None
@@ -172,12 +182,35 @@ class Service:
                          all(getattr(self.config,key)==getattr(candidate,key) for key in ('host','port','slave_id')))
             candidate.motion_profile_verified=bool(same_device)
         async with self._connection_lock:
+            old=self.controller
+            same_reference_target=(candidate.implementation=='candidate' and self.config.implementation=='candidate'
+                and candidate.mode==self.config.mode=='real'
+                and all(getattr(candidate,key)==getattr(self.config,key) for key in ('host','port','slave_id')))
+            # Retain evidence only in this process and for the same real target.
+            # A new simulator represents a new drive, never the old coordinate.
             await self._disconnect_locked(client)
+            retained=self._reference_evidence if same_reference_target else None
+            target=tuple(getattr(candidate,key) for key in ('mode','host','port','slave_id'))
+            if retained and retained['target']!=target:
+                retained=None
             self.connection_state='connecting'
             self.connection_error=''
             transport=(Simulator if candidate.mode=='sim' else TcpTransport)(candidate,self.trace)
             controller=(Legacy(candidate,transport,self.trace) if candidate.implementation=='baseline'
                         else Controller(candidate,Driver(candidate,transport),self.trace))
+            if retained:
+                controller.reference=retained['reference']
+                controller.reference.require_verification('重新连接同一驱动器，等待坐标核验')
+                controller.zero=retained['zero']
+                controller.home_status=retained['home_status']
+                controller.last_raw=retained['last_raw']
+                controller.last_raw_at=retained['last_raw_at']
+                controller.sample_at=retained['sample_at']
+                # Epoch values belong to individual transports; equal counters
+                # on replacement instances still require a reconnect evaluation.
+                controller.transport_epoch=None
+                controller.sample=retained['sample']
+                controller.driver.expected_words=retained['expected_words']
             try:
                 # Only observation on connect; never enable, reset or start a
                 # drive, even when a previously saved profile was armed.
@@ -421,9 +454,8 @@ class Service:
         self._require_connected()
         if ctrl is not self.controller or ctrl.epoch!=expected_epoch:
             raise LabError('停止或连接变化已取消结束手动流程，请重新检查')
-        ctrl.armed=ctrl.trusted=False
-        ctrl.home_status='not_homed'
-        ctrl.fault='手动控制已结束；请重新允许控制并回零'
+        ctrl.armed=False
+        ctrl.fault='手动控制已结束；请检查 / 恢复'
         ctrl.state='DISARMED'
         self._clear_manual()
         return self.manual_status()
@@ -524,6 +556,10 @@ class Service:
                     # including uncertain ACK outcomes, never on a queued write.
                     def before_send():
                         checkpoint()
+                        reason=reference_write_reason(parsed['address'],parsed['values'],ctrl.driver.expected_words)
+                        if reason:
+                            ctrl.reference.invalidate(reason)
+                            ctrl.home_status='not_homed'
                         for offset,value in enumerate(parsed['values']):
                             address=parsed['address']+offset
                             if address==0x0D0B:
@@ -609,11 +645,16 @@ class Service:
             self.config.__dict__.update(candidate.__dict__)
             if not pp_runtime_only:
                 self.controller.armed=False
-                self.controller.trusted=False
-                self.controller.driver.invalidate_parameters()
+                # Host runtime settings and mechanical calibration do not reset
+                # the drive's coordinate origin. Recheck control conditions only.
+                driver=self.controller.driver
+                coordinate_words={address:value for address,value in driver.expected_words.items()
+                                  if address in REFERENCE_ADDRESSES}
+                driver.invalidate_parameters()
+                # Host edits cannot accept unrelated external coordinate writes.
+                driver.expected_words.update(coordinate_words)
                 if not self.controller.pending_stop:
                     self.controller.state='DISARMED'
-                self.controller.home_status='not_homed'
         # PP runtime settings are applied/read back on the next PP start.
         # Saving them neither changes the coordinate reference nor writes the drive.
         return self.config.public(include_display=True)

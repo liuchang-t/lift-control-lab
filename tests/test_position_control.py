@@ -192,15 +192,17 @@ class PositionControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pp_monitor_ignores_unrelated_home_parameter_changes(self):
         from lab.registers import MONITOR_GROUPS
-        self.sim.regs[0x1023]=19
-        self.c.driver.monitor_index=next(i for i,g in enumerate(MONITOR_GROUPS) if g[0]==0x1023)
-        self.c.driver.monitor_last=0
-        await self.c.driver.monitor_parameter_turn(compare=True,mode='pp')
-        self.assertEqual(self.c.driver.parameter_words[0x1023]['value'],19)
-        self.sim.regs[0x101D]+=1
-        self.c.driver.monitor_index=next(i for i,g in enumerate(MONITOR_GROUPS) if g[0]==0x1017)
-        self.c.driver.monitor_last=0
-        with self.assertRaises(LabError):await self.c.driver.monitor_parameter_turn(compare=True,mode='pp')
+        # Match production serialization: the background scan shares monitor_index.
+        async with self.c._sequence:
+            self.sim.regs[0x1023]=19
+            self.c.driver.monitor_index=next(i for i,g in enumerate(MONITOR_GROUPS) if g[0]==0x1023)
+            self.c.driver.monitor_last=0
+            await self.c.driver.monitor_parameter_turn(compare=True,mode='pp')
+            self.assertEqual(self.c.driver.parameter_words[0x1023]['value'],19)
+            self.sim.regs[0x101D]+=1
+            self.c.driver.monitor_index=next(i for i,g in enumerate(MONITOR_GROUPS) if g[0]==0x1017)
+            self.c.driver.monitor_last=0
+            with self.assertRaises(LabError):await self.c.driver.monitor_parameter_turn(compare=True,mode='pp')
 
     async def test_tolerance_validation(self):
         for value in (0,-1,float('nan')):

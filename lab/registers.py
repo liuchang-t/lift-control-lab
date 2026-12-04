@@ -19,6 +19,8 @@ CATALOG = [
     (0x0309, 1, 'P03-09', 'DI4 极性', 'RW', '上限位'),
     (0x030A, 1, 'P03-10', 'DI5 功能', 'RW', '下限位'),
     (0x030B, 1, 'P03-11', 'DI5 极性', 'RW', '下限位'),
+    (0x030C, 1, 'P03-12', 'DI6 功能', 'RW', '硬件急停功能34'),
+    (0x030D, 1, 'P03-13', 'DI6 极性', 'RW', '硬件急停有效电平'),
     (0x0502, 2, 'P05-02', '每转指令数（双字推定）', 'RW', '单位核验/位宽待实机核验'),
     (0x0507, 2, 'P05-07', '电子齿轮分子', 'RW', '单位核验'),
     (0x0509, 2, 'P05-09', '电子齿轮分母', 'RW', '单位核验'),
@@ -74,18 +76,18 @@ for address,width,*_ in CATALOG:
 # Each background turn reads one bounded block after fresh protection feedback.
 # Addresses are contiguous only where the manual defines all covered words.
 STATIC_GROUPS = [(0x0C1A,1),(0x001F,2),(0x0502,2),(0x0507,4),
-                 (0x0200,1),(0x0202,1),(0x0306,6),(0x1010,2),(0x1016,1)]
+                 (0x0200,1),(0x0202,1),(0x0306,8),(0x1010,2),(0x1016,1)]
 MONITOR_GROUPS = [(0x1003,1),(0x100E,2),(0x1017,10),(0x1023,9),(0x4604,1)]
 PREFLIGHT_GROUPS = STATIC_GROUPS + MONITOR_GROUPS
 MONITOR_INTERVAL = .5
 MONITOR_MAX_AGE = 12.0
 MONITOR_ADDRESSES = {address+i for address,width in MONITOR_GROUPS for i in range(width)}
 REFERENCE_ADDRESSES = {0x0202,0x1016,0x0C1A,0x001F,0x0020,0x0502,0x0503,0x0507,0x0508,0x0509,0x050A,
-                       0x1010,0x1011,0x1023}
+                       0x1010,0x1011}
 
 
 def polling_policy(address):
-    if address in (0x0307,0x0B00,0x0B02,0x0B03,0x0B04,0x0B07,0x0B22,0x0C0D,0x0D0B,0x0D11,0x0D12):
+    if address in (0x0307,0x030C,0x030D,0x0B00,0x0B02,0x0B03,0x0B04,0x0B07,0x0B22,0x0C0D,0x0D0B,0x0D11,0x0D12):
         return dict(polling_kind='fast',polling_label='保护轮询',interval_s=None,
                     polling_notice='每个保护采样周期读取；周期由poll_s与总线响应决定，失鲜会停机。')
     if address in (0x1003,0x100E,0x1019,0x102A,0x4604):

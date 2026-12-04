@@ -5,6 +5,7 @@ import time
 from collections import deque
 from .model import CalibrationStore, SpeedStore, LabError
 from .units import finite
+from .reference import ReferenceState
 from .alarms import blocked, describe, jog_blocked, home_blocked
 from .driver import ParameterChanged, StopNotSettled
 
@@ -28,7 +29,7 @@ class Controller:
             self.speeds = {'pp':0., 'pv':0.}
             self.storage_error = '速度设置无法恢复，请检查配置文件：'+str(exc)
         self.zero = config.home_reference_pulse
-        self.trusted = False
+        self.reference = ReferenceState()
         self.armed = False
         self.epoch = 0
         driver.transport.write_guard = self._write_guard
@@ -72,6 +73,31 @@ class Controller:
         self.position_last_raw = None
         self.position_connection = None
         self.pp_no_motion = False
+        # 硬件急停（DI6 = FunIN.34）
+        self.estop_active = False
+        self.estop_active_last = False
+        self.estop_latched = False
+        self._estop_clear_pending = False
+        self._estop_lock = asyncio.Lock()
+        self._estop_generation = 0
+        self._estop_sample_at = 0.0
+        self._estop_cleanup_error = ''
+        self._estop_reset_generation = None
+        self.estop_recovery = dict(state='idle', error='', alarm_before=None,
+                                   alarm_after=None, reset_attempted=False)
+
+    @property
+    def trusted(self):
+        return self.reference.trusted
+
+    @trusted.setter
+    def trusted(self, value):
+        # Compatibility for tests and baseline adapters. Production transitions
+        # use explicit reference methods so reasons and pending evidence survive.
+        if value:
+            self.reference.establish()
+        else:
+            self.reference.invalidate('位置参考尚未建立或已失效')
 
     def _clear_position_result(self):
         self.position_status='idle'
@@ -84,7 +110,8 @@ class Controller:
     async def start(self):
         if self.config.release_enable_s:
             self.trace.add('configuration_notice',message='release_enable_s仅保留兼容，候选实现不延时自动去使能，以免干预外部运动')
-        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog())]
+        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog()),
+                       asyncio.create_task(self._fast_estop_loop())]
 
     def _write_guard(self):
         issued = self.epoch
@@ -100,6 +127,107 @@ class Controller:
             raise MotionCancelled(self.fault or '请先点击检查 / 恢复')
         if epoch != self.epoch:
             raise MotionCancelled('启动已被停止或新控制意图取消')
+
+    async def _watch_estop(self, active, observed_at=None):
+        """Apply each physical DI6 edge once; older parallel samples cannot undo it."""
+        if active is None:
+            return
+        observed_at = time.monotonic() if observed_at is None else observed_at
+        if observed_at < self._estop_sample_at:
+            return
+        self._estop_sample_at = observed_at
+        active = bool(active)
+        self.estop_active = active
+        if active == self.estop_active_last:
+            return
+        self.estop_active_last = active
+        self._estop_generation += 1
+        generation = self._estop_generation
+        if active:
+            self.estop_recovery = dict(state='idle', error='', alarm_before=None,
+                                       alarm_after=None, reset_attempted=False)
+            self._estop_trip()
+            await self._send_estop_clear()
+        else:
+            self.estop_recovery['state'] = 'pending'
+            if await self._send_estop_clear():
+                await self._post_estop_recover(generation)
+
+    def _estop_checkpoint(self, issued, generation):
+        if issued != self.epoch or generation != self._estop_generation:
+            raise MotionCancelled('急停处理已被新的输入或人工操作替代')
+
+    async def _clear_estop_alarm(self, checkpoint=lambda: None):
+        """One reset request per release, independent of the alarm dictionary."""
+        result = self.estop_recovery
+        try:
+            checkpoint()
+            before = (await self.driver._read_words(0x0B22, 1))[0]
+            checkpoint()
+            result['alarm_before'] = before
+            self.trace.add('estop_alarm_before_reset', **describe(before))
+            # Mark before sending: a lost ACK must not cause repeated reset writes.
+            result['reset_attempted'] = True
+            self._estop_reset_generation = self._estop_generation
+            await self.driver.wire.write_register(0x0D01, 1)
+            checkpoint()
+            after = (await self.driver._read_words(0x0B22, 1))[0]
+            checkpoint()
+            result['alarm_after'] = after
+            alarm = describe(after)
+            self.sample.update(alarm=alarm, alarm_raw=after, alarm_code=alarm['code'],
+                               alarm_text=alarm['text'])
+            self.trace.add('estop_alarm_reset', before=before, alarm=after,
+                           cleared=after == 0, attempt=1)
+            return True
+        except MotionCancelled:
+            raise
+        except Exception as exc:
+            result.update(state='failed', error=str(exc) or type(exc).__name__)
+            self.trace.add('estop_alarm_reset_failed', error=result['error'])
+            return False
+
+    async def _send_estop_clear(self):
+        """Run the field-tested 512/target/256/0 sequence, retaining failures."""
+        issued, generation = self.epoch, self._estop_generation
+        async with self._estop_lock:
+            checkpoint = lambda: self._estop_checkpoint(issued, generation)
+            try:
+                checkpoint()
+                self._estop_clear_pending = True
+                await self.driver.stop(True, checkpoint, global_stop=True)
+                checkpoint()
+                if self.pending_stop:
+                    self._stop_sent_epoch = issued
+                await self.driver.cancel_pp_target(checkpoint)
+                checkpoint()
+                await self.driver.clear_motion_commands(checkpoint)
+                checkpoint()
+            except MotionCancelled:
+                return False
+            except Exception as exc:
+                self._estop_cleanup_error = str(exc) or type(exc).__name__
+                self.stop_notice = '急停指令清理待确认：' + self._estop_cleanup_error
+                self.trace.add('estop_clear_failed', error=self._estop_cleanup_error)
+                return False
+            self._estop_cleanup_error = ''
+            self._estop_clear_pending = False
+            self.trace.add('estop_commands_cleared')
+            return True
+
+    def _estop_trip(self):
+        self.estop_latched = True
+        self._estop_clear_pending = True
+        self.armed = False
+        message = '设备已紧急停止（DI6）：请恢复急停开关，点击“解除急停锁存”，再“检查 / 恢复”'
+        if self.mode or self.pending_stop:
+            self._stop_intent(emergency=True, reason='硬件急停（DI6）')
+        else:
+            self.epoch += 1
+            self._retire_intent()
+            self.state = 'DISARMED'
+        self.fault = message
+        self.trace.add('estop_tripped', source='DI6')
 
     def _retire_intent(self):
         if self.intent:
@@ -125,7 +253,8 @@ class Controller:
         self.state = 'STOPPING'
         self.stop_notice = '正在发送停止指令并确认静止'
         if self.mode == 'home' and self.home_status != 'complete':
-            self.trusted = False
+            if self.home_triggered:
+                self.reference.invalidate('回零已启动但未完整完成')
             self.home_status = 'cancelled'
             self.home_phase = 'cancelled'
         if emergency:
@@ -135,19 +264,25 @@ class Controller:
 
     def take_manual_control(self):
         """Retire automatic intent without adding any device command."""
+        if self.mode == 'home' and self.home_triggered:
+            self.reference.invalidate('人工操作中断了已启动的回零')
         if self.mode=='pp':
             self.position_status='cancelled'
             self.position_detail='定位任务已取消，设备状态见反馈'
         self.epoch += 1
         self._retire_intent()
+        self._estop_clear_pending = False
+        if self.estop_latched:
+            self.estop_recovery.update(state='cancelled', error='自动恢复已由人工操作接管')
         self.pending_stop = False
         self.stop_confirmation = None
         self.stop_reason = ''
         self.stop_notice = ''
         self.mode = self.direction = self.target_cm = None
         self.applied_speed = 0
-        self.armed = self.trusted = False
-        self.home_status = 'not_homed'
+        self.armed = False
+        if not self.reference.established:
+            self.home_status = 'not_homed'
         self.home_triggered = False
         self.jog_no_motion = False
         self.manual_active = True
@@ -158,14 +293,16 @@ class Controller:
         self.trace.add('manual_takeover',epoch=self.epoch,automatic_stop=False)
 
     def _fault(self, message, reference_lost=False):
+        if reference_lost:
+            self.reference.invalidate(message)
         if getattr(self, 'manual_active', False):
-            self.armed = self.trusted = False
+            self.armed = False
             self.fault = str(message)
             self.trace.add('manual_observation_warning',message=str(message))
             return
         was_home = self.mode == 'home'
-        if reference_lost or was_home:
-            self.trusted = False
+        if was_home and self.home_triggered:
+            self.reference.invalidate('回零已启动但未完整完成：'+str(message))
         if not self.mode and not getattr(self,'manual_active',False) and not self.pending_stop:
             self.armed=False
             self.fault=str(message)
@@ -183,23 +320,37 @@ class Controller:
 
     async def observe(self):
         async with self._sample_lock:
+            sample_started = time.monotonic()
             data = await self.driver.sample()
             now = time.monotonic()
+            await self._watch_estop(data.get('estop_active'), sample_started)
             connection = self.driver.transport.epoch
+            # Coordinate-reset evidence is independent of TCP reconnection:
+            # serial servers may retain their socket while the drive restarts.
+            count_reset=(self.reference.established and self.mode!='home'
+                         and self.last_raw not in (None,0) and data['position_feedback']==0
+                         and self.sample.get('home_attained') and not data['home_attained'])
+            if count_reset:
+                self.reference.invalidate('位置计数归零且原回零完成状态消失，需重新回零')
+                self._fault('位置参考重置；请重新回零')
             if connection != self.transport_epoch:
                 self.transport_epoch = connection
                 if self.sample_at:
-                    self._fault('驱动连接周期变化，必须重新回原点',True)
+                    self.reference.require_verification('通信恢复，待核对位置及坐标参数')
+                    self._fault('通信连接已恢复，请检查 / 恢复以核对当前状态')
             raw = data['position_feedback']
             self._observed_motion=abs(data['speed_rpm'])>1 or (self.last_raw is not None and abs(raw-self.last_raw)>2)
             if self.trusted and self.mode not in (None, 'pv') and self.last_raw is not None:
                 elapsed = max(0,now-self.last_raw_at)
                 allowed = self.config.pulse(2)+max(self.config.max_pp_speed,self.config.max_pv_speed)*elapsed*1.5
                 if abs(raw-self.last_raw) > allowed:
-                    self._fault('位置计数跳变超出运动包络',True)
+                    self.reference.require_verification('位置反馈跳变，待复读核对')
+                    self._fault('位置反馈跳变，请检查 / 恢复核对')
             alarm = data['alarm']
             if alarm['reference_lost']:
-                self.trusted = False
+                self.reference.invalidate(alarm['text']+'：位置计数或反馈异常')
+            elif alarm.get('reference_suspect'):
+                self.reference.require_verification(alarm['text']+'：编码器反馈待核验')
             if alarm['raw_code'] != self._last_alarm:
                 self._last_alarm = alarm['raw_code']
                 event=dict(alarm,observed_at=time.time())
@@ -217,10 +368,87 @@ class Controller:
             self.sample,self.sample_at=data,now
             return data
 
+    async def reset_estop(self):
+        """Acknowledge the hardware latch without restarting a motion or reset loop."""
+        async with self._sequence:
+            if self.estop_active:
+                raise LabError('急停开关仍有效，请先解除急停；人工使能、失能和故障复位仍可操作')
+            if (self._estop_clear_pending or self.estop_recovery['state']=='cancelled') and not await self._send_estop_clear():
+                raise LabError(self.stop_notice or '急停指令清理尚未确认')
+            issued = self.epoch
+            first = await self.observe()
+            second = await self.observe()
+            if issued != self.epoch or self.estop_active:
+                raise MotionCancelled('急停状态已变化')
+            if (abs(first['speed_rpm']) > 1 or abs(second['speed_rpm']) > 1
+                    or abs(first['position_feedback']-second['position_feedback']) > 20):
+                raise LabError('反馈仍有运动，尚不能确认急停恢复')
+            if self.estop_recovery['state'] in ('pending', 'failed', 'cancelled'):
+                await self._post_estop_recover(self._estop_generation)
+            # A reset failure remains visible, but does not prevent manual intervention.
+            if self.estop_recovery['state'] == 'failed':
+                raise LabError('急停恢复未完成：' + self.estop_recovery['error'])
+            self.mode = self.direction = self.target_cm = None
+            self.pending_stop = False
+            self.stop_notice = ''
+            self.stop_confirmation = 'feedback'
+            self._stop_sent_epoch = None
+            self.applied_speed = 0
+            self.estop_latched = False
+            self.armed = False
+            self.fault = ''
+            self.state = 'DISARMED'
+            self.trace.add('estop_reset', still_active=False)
+        return self.snapshot()
+
+    async def _post_estop_recover(self, generation=None):
+        generation = self._estop_generation if generation is None else generation
+        issued = self.epoch
+        async with self._estop_lock:
+            checkpoint = lambda: self._estop_checkpoint(issued, generation)
+            try:
+                checkpoint()
+                if self.estop_active or self._estop_clear_pending:
+                    return
+                await self.driver._write_register(0x0D11, 0)
+                checkpoint()
+                await self.driver.read_force_inputs()
+                checkpoint()
+                self.trace.add('estop_force_di_cleared')
+                await self._restore_di3_polarity(checkpoint)
+                if self._estop_reset_generation != generation:
+                    if not await self._clear_estop_alarm(checkpoint):
+                        return
+                elif self.estop_recovery.get('alarm_after') is None:
+                    # Do not repeat D01 after lost ACK/readback. A later explicit
+                    # acknowledgement may observe the result without another reset.
+                    after=(await self.driver._read_words(0x0B22,1))[0]
+                    checkpoint()
+                    self.estop_recovery['alarm_after']=after
+                self.estop_recovery.update(state='complete', error='')
+            except MotionCancelled:
+                return
+            except Exception as exc:
+                self.estop_recovery.update(state='failed', error=str(exc) or type(exc).__name__)
+                self.trace.add('estop_recover_failed', error=self.estop_recovery['error'])
+
+    async def _restore_di3_polarity(self, checkpoint=lambda: None):
+        """Restore the field DI3 polarity after the interrupted bus operation."""
+        current = (await self.driver._read_words(0x0307, 1))[0]
+        checkpoint()
+        if current != 0:
+            await self.driver._write_register(0x0307, 0)
+            checkpoint()
+            self.trace.add('di3_polarity_restored', was=current)
+
     async def arm(self, hardware_confirmed=False):
         async with self._sequence:
             if self.pending_stop or self.mode is not None:
                 raise LabError('运动中或停止未确认，不能允许控制')
+            if self.sample.get('estop_active'):
+                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
+            if self.estop_latched:
+                raise LabError('急停未复位：请先点击“解除急停锁存”')
             self.armed=False
             self.epoch+=1
             issued=self.epoch
@@ -234,13 +462,19 @@ class Controller:
                     raise LabError('请先核实独立硬急停、物理限位、机械自锁、单位与方向')
             report=await self.driver.preflight()
             if report.get('reference_changed'):
-                self.trusted=False
+                self.reference.invalidate('坐标相关驱动参数已改变')
                 self.home_status='not_homed'
             if report['failures']:
                 raise LabError('；'.join(report['failures']))
             await self.observe()
             if issued!=self.epoch or self.pending_stop:
                 raise LabError('允许控制已被停止/连接变化取消')
+            if self.sample.get('estop_active'):
+                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
+            if self.estop_latched:
+                raise LabError('急停未复位：请先点击“解除急停锁存”')
+            if self.reference.pending and not any(self.sample.get('alarm',{}).get(k,False) for k in ('reference_lost','reference_suspect')):
+                self.reference.verify(self.reference.revision)
             self.armed,self.fault,self.emergency=True,'',False
 
             self.state='IDLE'
@@ -257,6 +491,8 @@ class Controller:
                     raise MotionCancelled('旧停止请求已被新手动指令或控制意图取消')
             try:
                 if self._stop_sent_epoch!=issued:
+                    # 急停用 512 中止定位（实测不报警、不丢参考，滑行约 0.45cm）；
+                    # 普通停止保持 256。
                     if self._global_stop:
                         await self.driver.stop(self.emergency, checkpoint, global_stop=True)
                     else:
@@ -267,16 +503,29 @@ class Controller:
             except MotionCancelled:
                 return not self.pending_stop
             ack_only=self.driver.jog_context and not self._global_stop and self.sample.get('alarm_code')!=0x601
+            estop_stop=bool(self.emergency or self.estop_latched)
+            moving_now=False
             if not ack_only:
                 first=await self.observe()
                 await asyncio.sleep(.06)
                 second=await self.observe()
-                if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
+                moving_now=(abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1
+                            or abs(first['position_feedback']-second['position_feedback'])>20)
+                # Command ACK does not establish physical standstill.
+                if moving_now:
                     return False
             if issued!=self.epoch:
                 return False
             defer_home_fault=(not ack_only and (first['alarm_code']==0x601 or second['alarm_code']==0x601))
-            if not ack_only and not defer_home_fault:
+            if estop_stop:
+                # No force-DI enable transition while an emergency stop is active.
+                if self.estop_latched:
+                    if self._estop_clear_pending and not await self._send_estop_clear():
+                        return False
+                else:
+                    await self.driver.clear_motion_commands(checkpoint)
+                checkpoint()
+            elif not ack_only and not defer_home_fault:
                 try:
                     cleaned=await self.driver.release_bus_enable(checkpoint)
                     checkpoint()
@@ -290,7 +539,9 @@ class Controller:
                     self._stop_sent_epoch=None
                     raise
             if defer_home_fault:
-                self.armed=self.trusted=False
+                self.armed=False
+                if self.mode=='home' and self.home_triggered:
+                    self.reference.invalidate('本次回零失败')
                 self.fault='Er.601 回原点失败；已确认静止。先失能，再点击故障复位'+('；软件急停仍锁存' if self.emergency else '')
                 self.trace.add('home_fault_cleanup_deferred',code=0x601,automatic_reset=False)
             if self.mode=='pp' and defer_home_fault:
@@ -325,8 +576,10 @@ class Controller:
             return
         self.fault='停止待确认：'+str(exc)
         self.armed=False
-        if not isinstance(exc, ParameterChanged) or exc.reference_lost:
-            self.trusted=False
+        if isinstance(exc, ParameterChanged) and exc.reference_lost:
+            self.reference.invalidate(str(exc))
+        elif not isinstance(exc, ParameterChanged):
+            self.reference.require_verification('停止反馈暂不可用，待通信恢复核验')
         self.state='MOTION_UNKNOWN'
         self.stop_notice=self.fault
 
@@ -353,7 +606,6 @@ class Controller:
         # A button is an explicit command, not an automatic recovery program.
         # Retire queued starts/heartbeats before waiting for their sequence lock.
         was_armed=self.armed
-        was_trusted=self.trusted
         was_home=self.mode=='home'
         was_active=bool(self.mode or self.pending_stop or getattr(self,'manual_active',False))
         previous_home=self.home_status
@@ -384,7 +636,7 @@ class Controller:
                         result['cleared']=words[0]==0
                         self.sample.update(alarm=alarm,alarm_raw=words[0],alarm_code=alarm['code'],alarm_text=alarm['text'])
                         if alarm['reference_lost']:
-                            was_trusted=False
+                            self.reference.invalidate(alarm['text']+'：位置计数或反馈异常')
                     else:
                         result['matched']=words[0]==value
                         self.sample['di3_logic']=words[0]
@@ -404,7 +656,7 @@ class Controller:
                 self.manual_active=False
                 self.manual_failed=False
                 self.armed=was_armed and not was_active and not self.emergency
-                self.trusted=was_trusted and not was_home
+                # Never restore a saved boolean over newer reference evidence.
                 self.home_status=previous_home if not was_home else 'cancelled'
                 if was_home:
                     self.home_phase='idle'
@@ -485,7 +737,6 @@ class Controller:
         if max(params['home_speed'],params['home_creep_speed'])>params['max_velocity']:
             raise LabError('HOME速度超过驱动最大速度限制')
         self._clear_position_result()
-        self.trusted=False
         self.mode,self.direction,self.target_cm='home','down',None
         self.home_status='starting'
         self.home_phase='preparing'
@@ -499,6 +750,7 @@ class Controller:
         self.progress_raw=data['position_feedback']
         self.state='STARTING'
         def triggered():
+            self.reference.invalidate('本次回零已启动，等待完整建立参考')
             self.home_triggered=True
             self.home_seen_lower=self.driver.home_start_sample['lower_limit']
             self.home_phase='leaving_lower' if self.home_seen_lower else 'seeking_lower'
@@ -512,14 +764,13 @@ class Controller:
         except MotionCancelled:
             raise
         except Exception as exc:
-            self._fault('回零启动未确认：'+str(exc),True)
+            self._fault('回零启动未确认：'+str(exc),self.home_triggered)
             raise LabError(self.fault,503)
         return self.snapshot()
 
     async def set_servo_given(self, enabled):
         # Explicit register controls supersede the automatic cleanup intent.
         # Relinquishing ownership does not assert that the drive is disabled.
-        was_trusted=self.trusted
         was_home=self.mode=='home'
         previous_home=self.home_status
         self.take_manual_control()
@@ -557,7 +808,7 @@ class Controller:
                 checkpoint()
                 self.driver.jog_context=False
                 self.driver.jog_running=False
-                self.trusted=was_trusted and not was_home and not self.sample.get('alarm',{}).get('reference_lost',False)
+                # Never restore a saved boolean over newer reference evidence. and not self.sample.get('alarm',{}).get('reference_lost',False)
                 self.home_status=previous_home if not was_home else 'cancelled'
                 if was_home:
                     self.home_phase='idle'
@@ -583,6 +834,8 @@ class Controller:
 
     async def command(self, command):
         action=command.get('action')
+        if action=='reset_estop':
+            return await self.reset_estop()
         if action in ('servo_p03_enable','servo_p03_disable'):
             return await self.operator_write(action,0x0307,1 if action=='servo_p03_enable' else 0,0x0307)
         if action in ('servo_enable','servo_disable'):
@@ -618,7 +871,7 @@ class Controller:
             if self.mode=='home':
                 raise LabError('回零进行中，普通运动被禁止；可执行停止')
             if not self.trusted and action not in ('up','down'):
-                raise LabError('位置参考未可信，请先完成模式17回原点')
+                raise LabError('位置参考待核验，请点击检查 / 恢复' if self.reference.established else '位置参考未可信，请先完成模式17回原点')
             intent=command.get('intent_id')
             if action in ('up','down'):
                 if not isinstance(intent,str) or not 1<=len(intent)<=128:
@@ -638,7 +891,7 @@ class Controller:
             data=await self.observe()
             self._checkpoint(issued)
             if not self.trusted and action not in ('up','down'):
-                raise LabError('新反馈使位置参考失效，请重新回原点')
+                raise LabError('位置参考待核验，请点击检查 / 恢复' if self.reference.established else '新反馈使位置参考失效，请重新回原点')
             current=self.config.cm(data['position_feedback']-self.zero)
             mode='pv' if action in ('up','down') else 'pp'
             cm=target=None
@@ -659,7 +912,7 @@ class Controller:
                     second=await self.observe()
                     self._checkpoint(issued)
                     if not self.trusted:
-                        raise LabError('位置参考已失效，请重新回零')
+                        raise LabError('位置参考待核验，请点击检查 / 恢复' if self.reference.established else '位置参考已失效，请重新回零')
                     if (abs(second['speed_rpm'])<=1 and
                         abs(second['position_feedback']-data['position_feedback'])<=20 and
                         abs(target-second['position_feedback'])<=self.config.pulse(self.config.pp_tolerance_cm)):
@@ -770,7 +1023,7 @@ class Controller:
             if issued!=self.epoch or self.pending_stop or self.state!='HOMING':
                 return
             self.zero=self.config.home_reference_pulse
-            self.trusted=True
+            self.reference.establish()
             self.home_status='complete'
             self.home_phase='complete'
             self.home_triggered=False
@@ -797,11 +1050,11 @@ class Controller:
         height=self.config.cm(data['position_feedback']-self.zero)
         lower,upper=self.config.soft_lower_cm,self.config.soft_upper_cm
         if (self.direction=='up' and height>upper+self.config.home_tolerance_cm) or (self.direction=='down' and height<lower-self.config.home_tolerance_cm):
-            self._fault('反馈超出软件行程保护范围',True)
+            self._fault('反馈超出软件行程保护范围')
             return
         if self.mode=='pp':
             if not self.trusted:
-                self._fault('定位参考已失效',True)
+                self._fault(self.reference.reason or '定位参考待核验')
                 return
             if self.driver.force_status()['selection']!=0 or data.get('di3_function')!=1 or data.get('di3_logic')!=1 or not (data['di_monitor']&4):
                 self._fault('PP使能给定或物理DI配置改变')
@@ -847,6 +1100,12 @@ class Controller:
                     await self._monitor_home(data)
                 elif self.state=='MOVING':
                     await self._monitor_motion(data)
+                if self.estop_latched and self._estop_clear_pending and not self.pending_stop and not getattr(self,'manual_active',False):
+                    if await self._send_estop_clear() and not self.estop_active:
+                        await self._post_estop_recover(self._estop_generation)
+                if (self.estop_latched and not self.estop_active and not self._estop_clear_pending
+                        and self.estop_recovery['state']=='pending' and not getattr(self,'manual_active',False)):
+                    await self._post_estop_recover(self._estop_generation)
                 if not self.pending_stop and not getattr(self,'manual_active',False) and not self._sequence.locked():
                     async with self._sequence:
                         issued=self.epoch
@@ -868,7 +1127,8 @@ class Controller:
             except ParameterChanged as exc:
                 self._fault(str(exc),exc.reference_lost)
             except Exception as exc:
-                self._fault('状态采集/保护失败：'+str(exc),True)
+                self.reference.require_verification('状态采集暂不可用，待恢复后核验')
+                self._fault('状态采集/保护失败：'+str(exc))
             await asyncio.sleep(self.config.poll_s)
 
     async def _watchdog(self):
@@ -877,7 +1137,8 @@ class Controller:
             if self.mode=='pv' and self.state=='MOVING' and now-self.last_heartbeat>=self.config.deadman_s:
                 self._stop_intent(reason='点动保活超时：超过 %.2g 秒未收到心跳，已请求停止'%self.config.deadman_s)
             if self.mode and self.state in ('MOVING','HOMING','STARTING') and self.sample_at and now-self.sample_at>self.config.control_latency_s:
-                self._fault('位置反馈超过保护延迟预算，运动状态未知',True)
+                self.reference.require_verification('位置反馈过期，待恢复后核验')
+                self._fault('位置反馈超过保护延迟预算，运动状态未知')
             if self.mode=='home' and self.state in ('HOMING','STARTING') and now-self.started>self.config.home_timeout_s:
                 self._fault('回零超时',True)
             if self.pending_stop:
@@ -889,6 +1150,26 @@ class Controller:
                         self._stop_wait_error(exc)
             await asyncio.sleep(.05)
 
+    async def _fast_estop_loop(self):
+        """Observe DI6 edges; motion cancellation is performed while ESTOP is held."""
+        while not self._closed:
+            try:
+                fn = self.sample.get('di6_function')
+                logic = self.sample.get('di6_logic')
+                if fn == 34 and logic in (0, 1):
+                    sample_started = time.monotonic()
+                    monitor = (await self.driver.wire.read_registers(0x0B03, 1))[0]
+                    level = (int(monitor) >> 5) & 1
+                    active = (level == 1) if logic == 1 else (level == 0)
+                    await self._watch_estop(active, sample_started)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            # 急停锁存/按下期间最快；运动中次之；空闲时降低总线占用。
+            await asyncio.sleep(.03 if (self.estop_latched or self.estop_active)
+                                else (.05 if self.mode else .2))
+
     def snapshot(self):
         data=dict(self.sample)
         data['eeprom_check']=self.driver.eeprom_status()
@@ -896,6 +1177,7 @@ class Controller:
         data['stop_reason']=self.stop_reason
         data['stop_notice']=self.stop_notice if self.pending_stop else ''
         data['stop_confirmation']=self.stop_confirmation
+        data['position_reference']=self.reference.snapshot()
         data['motion_notice']='命令已应答，未检测到运动' if self.mode=='pv' and self.state=='MOVING' and self.jog_no_motion else ''
         if self.mode=='pp' and self.state=='MOVING' and self.pp_no_motion:
             data['motion_notice']='定位指令已应答，未检测到运动'
@@ -929,6 +1211,9 @@ class Controller:
             target_height=None if self.target_cm is None else self.target_cm/self.config.travel_cm*100,
             speeds=speeds,applied_speed_pr_s=self.applied_speed,command_speed_cm_s=self.config.cm(self.applied_speed),
             position_trusted=self.trusted,zero_pulse=self.zero,armed=self.armed,pending_stop=self.pending_stop,
+            estop_latched=self.estop_latched,estop_active=self.estop_active,
+            estop_cleanup=dict(pending=self._estop_clear_pending,error=self._estop_cleanup_error),
+            estop_recovery=dict(self.estop_recovery),
             intent_id=self.intent,epoch=self.epoch,faults=[x for x in (self.fault,self.storage_error) if x],
             travel_height_cm=self.config.travel_cm,base_height_cm=self.config.base_cm,
             soft_lower_cm=self.config.soft_lower_cm,soft_upper_cm=self.config.soft_upper_cm,

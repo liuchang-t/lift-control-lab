@@ -201,7 +201,7 @@ class FieldAlarmEncodingTests(unittest.TestCase):
         self.assertEqual(alarm['manual_category'],'warning')
         self.assertTrue(alarm['manual_resettable'])
         self.assertTrue(alarm['reset_allowed'])
-        self.assertTrue(alarm['reference_lost'])
+        self.assertFalse(alarm['reference_lost'])
         self.assertEqual(alarm['encoding'],'field_observed_alias')
         self.assertEqual(describe(0xE602)['manual_category'],'unknown')
 

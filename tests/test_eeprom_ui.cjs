@@ -298,3 +298,23 @@ for(const state of ['FAULT','MOVING','HOMING','DISARMED']){
 assert.ok(html.includes('复位前先失能'));
 assert.ok(html.includes('P03-07 · DI3极性给定'));
 assert.doesNotMatch(html,/不代替独立硬急停|给定读回 ≠ 使能完成/);
+
+// Hardware ESTOP status must report actual cleanup and leave manual controls exposed.
+vm.runInContext('renderConnection(connected)',context);
+context.estopDetail={estop_active:true,estop_latched:true,estop_cleanup:{pending:true,error:'停止应答丢失'},estop_recovery:{state:'idle'}};
+vm.runInContext('renderEstop(estopDetail)',context);
+assert.match(get('estopTitle').textContent,/已按下/);
+assert.match(get('estopHint').textContent,/清理待完成/);
+assert.match(get('estopError').textContent,/停止应答丢失/);
+assert.equal(get('estopResetBtn').disabled,true);
+assert.doesNotMatch(html,/aria-modal="true"/);
+assert.doesNotMatch(css,/\.estop-modal/);
+context.estopDetail={estop_active:false,estop_latched:true,estop_cleanup:{pending:false,error:''},estop_recovery:{state:'complete',alarm_after:0}};
+vm.runInContext('renderEstop(estopDetail)',context);
+assert.match(get('estopHint').textContent,/故障复位后报警为0/);
+assert.equal(get('estopResetBtn').disabled,false);
+context.estopDetail.estop_recovery.alarm_after=0x620;
+vm.runInContext('renderEstop(estopDetail)',context);
+assert.match(get('estopHint').textContent,/0x620/);
+assert.doesNotMatch(get('estopHint').textContent,/报警为0|速度\/位置指令均已复位/);
+console.log('Hardware ESTOP UI: nonmodal status, actual cleanup and reset results, manual access retained.');

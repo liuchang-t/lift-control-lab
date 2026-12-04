@@ -23,7 +23,9 @@ def build_readiness(service, client):
     pending = bool(data.get('pending_stop'))
     moving = bool(getattr(ctrl, 'mode', None))
     armed = bool(data.get('armed'))
+    estop = bool(data.get('estop_latched') or data.get('estop_active'))
     trusted = bool(data.get('position_trusted'))
+    reference_pending = bool(data.get('position_reference',{}).get('pending_verification'))
     alarm = data.get('alarm', {})
     code = alarm.get('code', 0)
     upper, lower = data.get('upper_limit'), data.get('lower_limit')
@@ -68,7 +70,10 @@ def build_readiness(service, client):
     check('units', '驱动/配置换算一致', unit_ok,
           '连接后和运动前读取每转指令数、编码器及电子齿轮；数值一致不等于已核实机械导程或实际生效。')
     check('armed', '设备检查通过', armed, '点击“检查 / 恢复”；通过预检后才允许启动。')
-    check('reference', '位置参考可信', trusted, '仅PP定位需要可信参考；基础点动无需回零。')
+    check('estop', '急停未触发', not estop,
+          '设备已紧急停止：请恢复急停开关，点击“解除急停锁存”，再“检查 / 恢复”。'
+          if estop else '急停未触发。')
+    check('reference', '位置参考可信', trusted, '原参考保留，点击检查 / 恢复核对反馈及参数。' if reference_pending else '仅PP定位需要可信参考；基础点动无需回零。')
     check('pp_speed', 'PP速度非零', pp_ok, 'PP速度为0时不启动定位；修改PP速度并保存。')
     check('pv_speed', '点动速度非零', pv_ok, '点动速度以cm/s保存，按机械比例换算整数rpm写0x4604。')
     check('range', '定位目标范围', trusted,
@@ -111,6 +116,8 @@ def build_readiness(service, client):
         summary = '设备正在运动（非本后端任务）'
         steps.append('当前仅观察反馈，不自动停止或撤销位置参考；需要控制时由你明确发起操作。')
     else:
+        if estop:
+            steps.insert(0, '设备已紧急停止：请恢复急停开关，点击“解除急停锁存”，再“检查 / 恢复”。')
         if not eeprom_ok:
             steps.append('人工核实 P0C-13；值为0后再重新检查，不要反复点击故障复位。')
         if not valid_di:
@@ -135,7 +142,10 @@ def build_readiness(service, client):
         if not armed and jog_alarm_ok and eeprom_ok and valid_di and storage_ok:
             steps.append('点击“检查 / 恢复”，解除软件锁定并核对驱动条件。')
             action('arm', '检查 / 恢复', idle)
-        if not trusted and not home_blocked(data):
+        if reference_pending:
+            steps.append('原位置参考保留，当前待核验；点击检查 / 恢复，无需仅因通信异常重新回零。')
+            action('arm', '检查 / 恢复', idle)
+        elif not trusted and not home_blocked(data):
             if upper:
                 steps.append('上限位有效，先现场检查；当前不能开始负向回零。')
             else:

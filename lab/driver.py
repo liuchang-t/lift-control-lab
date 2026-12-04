@@ -351,6 +351,13 @@ class Driver:
         value['alarm_text'] = value['alarm']['text']
         di3=await self._read_words(0x0306,2)
         value['di3_function'],value['di3_logic']=di3
+        di6=await self._read_words(0x030C,2)
+        value['di6_function'],value['di6_logic']=di6
+        # DI6 = FunIN.34 紧急停机（硬件急停按钮）
+        value['estop_active'] = bool(
+            value['di6_function'] == 34
+            and value['di6_logic'] in (0, 1)
+            and di_input_active(value['di_monitor'], 5, value['di6_logic']))
         value['home_attained'] = bool(value['status_word'] & 8)
         value['upper_limit'] = value['di4_function'] == 14 and di_input_active(value['di_monitor'], 3, value['di4_logic'])
         value['lower_limit'] = value['di5_function'] == 15 and di_input_active(value['di_monitor'], 4, value['di5_logic'])
@@ -806,12 +813,16 @@ class Driver:
                 errors.append(exc)
         if self.jog_context:
             checkpoint()
-            keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
-            try:
-                await self.jog_command(65 if emergency or not keep_enabled else 1, checkpoint)
-                self.jog_running=False
-            except Exception as exc:
-                errors.append(exc)
+            # Emergency handling retires the local JOG task without creating
+            # another JOG enable request that could interfere with external buttons.
+            # Ordinary stop/release still cancels this tool's own JOG direction.
+            if not emergency:
+                keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
+                try:
+                    await self.jog_command(1 if keep_enabled else 65, checkpoint)
+                except Exception as exc:
+                    errors.append(exc)
+            self.jog_running=False
         if errors:
             raise errors[0]
 
@@ -821,6 +832,33 @@ class Driver:
         checkpoint()
         await self.jog_command(65, checkpoint)
         self.jog_running=False
+
+    async def cancel_pp_target(self, checkpoint=lambda:None):
+        """Retire the absolute PP target using current feedback after bus stop.
+
+        This is the field-tested DI6 sequence, not evidence that HOME mode was exited.
+        """
+        words = await self._read_words(0x0B07, 2)      # 当前位置反馈（双字）
+        checkpoint()
+        current = registers_to_int32_le_word(words)
+        await self._write_int32(0x100E, current)
+        checkpoint()
+        self.transport.trace.add('pp_target_cancelled', position=current)
+
+    async def clear_motion_commands(self, checkpoint=lambda:None):
+        """Send the field-tested bus stop/clear sequence without a JOG enable request.
+
+        The caller separately verifies physical standstill. External continuously
+        supplied JOG requests remain the responsibility of their source.
+        """
+        checkpoint()
+        await self.wire.write_register(0x0D08, 256)
+        checkpoint()
+        await self.wire.write_register(0x0D08, 0)
+        checkpoint()
+        self.jog_running=False
+        self.jog_context=False
+        self.jog_enable_epoch=None
 
     async def speed(self, mode, speed):
         if mode == 'pv':

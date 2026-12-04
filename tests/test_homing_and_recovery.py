@@ -175,7 +175,7 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await self.ctrl.command({'action':'set_speed','mode':'pv','speed_cm_s':.35})
         self.assertEqual(self.ctrl.speeds,previous)
 
-    async def test_pp_alarm_is_advisory_and_manual_reset_does_not_restart_or_trust(self):
+    async def test_following_error_and_manual_reset_preserve_reference_without_restart(self):
         await self.home()
         await self.retract()
         await self.ctrl.command({'action':'goto','target_cm':3})
@@ -183,11 +183,11 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.ctrl.observe()
         self.assertTrue(self.ctrl.armed)
         self.assertFalse(self.ctrl.pending_stop)
-        self.assertFalse(self.ctrl.trusted)
+        self.assertTrue(self.ctrl.trusted)
         await self.ctrl.command({'action':'reset_fault','confirm_reset':True})
         self.assertEqual(self.sim.regs[0x0B22],0)
         self.assertFalse(self.ctrl.armed)
-        self.assertFalse(self.ctrl.trusted)
+        self.assertTrue(self.ctrl.trusted)
         self.assertIsNone(self.ctrl.mode)
         self.assertIn((0x0D01,1),self.writes())
 

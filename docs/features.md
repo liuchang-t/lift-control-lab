@@ -14,7 +14,8 @@
 | P03-07使能/失能 | 独立写1/0后读取；不附加停止、预检或强制DI序列 |
 | 故障复位 | 单次D01=1后读取P0B-34；不附加601恢复或预检 |
 | 停止定位 | 全局正常停止256，确认静止后共用失能收尾；停止待确认期间不启动新普通运动 |
-| 顶部停止/急停 | 固定发送P0D-08=256/512；有JOG时补充撤销请求；实际反馈确认静止，急停保留用户锁存 |
+| 顶部停止/急停 | 固定发送P0D-08=256/512；普通停止撤销本工具JOG请求，急停不写P0D-11；实际反馈确认静止 |
+| DI6硬急停 | 采样P03-12/13与DI6，取消旧任务并清指令；解除边沿单次通用D01，恢复不续走 |
 | 连续点动 | 每次读取P0D-11，非1才使能；停止以正确应答完成，不等待静止，不循环失能/使能 |
 | 点动保护 | 实际DI限制方向；所有报警只提示，不单独锁定；松手、动作心跳和通信保护保留 |
 | 点动无运动 | 仅诊断，不锁定或自动停止；同时存在950时建议人工复位，952不作同等推断 |
@@ -39,7 +40,7 @@
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET / POST | `/api/config` | 脱敏配置 / 停机时保存允许的参数；仅PP加减速度和定位容差变化保留参考与检查状态，其他配置变化撤销 |
+| GET / POST | `/api/config` | 脱敏配置 / 停机时保存允许的参数；运行参数及软件范围保存不撤销既有坐标参考 |
 | GET | `/api/connection` | 当前连接、保存目标、连接状态和错误 |
 | POST | `/api/connection/save` | 保存下一次目标；兼容POST `/api/connection` |
 | POST | `/api/connection/connect` | 显式连接；真实设备要求 `confirm_real` |
@@ -71,6 +72,7 @@
 {"action":"set_speed","mode":"pp","speed_cm_s":1.05}
 {"action":"estop"}
 {"action":"reset_fault"}
+{"action":"reset_estop"}
 {"action":"servo_enable"}
 {"action":"servo_disable"}
 {"action":"servo_p03_enable"}
@@ -86,6 +88,14 @@
 直接按钮的请求及结果详见[显式寄存器操作](control-flow.md#显式寄存器操作)。`details.operator_result`包含action、address、value、write_ack、read_address、read_value、read_error及时间；复位结果另含alarm、cleared，P03-07结果另含matched。写应答失败返回接口错误；读回失败或报警未清除保留操作结果，由这些字段区分。`ok`表示接口处理完成，不表示故障已清除或实际使能已完成。
 
 状态包含 `online/control_mode/implementation/details`；details提供高度、速度、期望速度、报警建议、可信参考、参数观测和停止状态。`motion_notice/motion_advice` 是诊断，不等价于故障锁定。950无运动建议随运动恢复、动作结束或950消失清除；物理限位停止提示在有效新反馈确认脱离后清除，历史日志保留。
+
+## 硬件急停接口与位置参考
+
+`reset_estop`用于解除硬急停流程锁存，按钮显示“解除急停锁存”，与`reset_fault`的单条D01语义分开。DI6仍有效、清理未完成或实际尚未静止时报告具体状态；这些状态不封锁人工寄存器操作。硬急停解除后的自动故障复位不按报警码设白名单，不自动重试或恢复旧任务。
+
+硬急停状态以不遮挡控制区的状态条显示，区分输入有效、清理待完成、错误和恢复结果。界面不因输入已解除就无条件显示“指令已清空”。软件急停保留人工锁存，检查 / 恢复本身不插入设备恢复写入。
+
+`details.position_reference`提供`established`、`pending_verification`、`trusted`、`reason`和`revision`。待核验时界面显示“参考保留·待核验”，指引点击“检查 / 恢复”，不直接要求回零。公共参考状态区分已建立、待核验和实际失效。通信异常、同设备重连先核验，不直接删除既有参考；不同目标不继承参考。驱动器断电重启使计数归零后必须重新HOME。手动停止、使能、复位及运行参数保存不因操作本身撤销参考，位置计数重置、HOME启动及坐标相关写入单独处理。
 
 ## Bridge、MQTT与冻结基线
 
@@ -121,7 +131,7 @@ HOME下限位附近曾出现约4～5次掉电重启，P10-03恢复为3（PV）�
 
 ## PP加减速度设置
 
-页面分别设置PP加速度、减速度和急停减速度，单位cm/s²。配置键为`pp_acceleration_cm_s2`、`pp_deceleration_cm_s2`、`pp_emergency_deceleration_cm_s2`，默认均为空；空值沿用驱动器本次读值，非空值在下一次PP准备时换算为cmd/s²，写入P10-27/29/31并逐项实际读回。保存只更新控制台配置，不立即写设备。仅改变这三项与`pp_tolerance_cm`时保留当前可信参考和检查状态，参数保存仍需确认静止。
+页面分别设置PP加速度、减速度和急停减速度，单位cm/s²。配置键为`pp_acceleration_cm_s2`、`pp_deceleration_cm_s2`、`pp_emergency_deceleration_cm_s2`，默认均为空；空值沿用驱动器本次读值，非空值在下一次PP准备时换算为cmd/s²，写入P10-27/29/31并逐项实际读回。保存只更新控制台配置，不立即写设备。参数保存仍需确认静止；速度、加减速度、软件范围等运行配置不直接撤销已建立的坐标参考。
 
 HOME配置API接受`home_speed_cm_s`、`home_creep_speed_cm_s`、`home_acceleration_cm_s2`，统一换算后保存到旧`home_speed`、`home_creep_speed`、`home_acceleration`字段，旧字段继续表示cmd/s或cmd/s²。配置响应的`home_display`提供派生的页面单位值，不改变既有配置文件单位语义。
 

@@ -57,7 +57,9 @@ class ConnectionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.request('POST',path,body)
         with self.assertRaises(ConnectionError):
             await old.transaction(append_crc(bytes.fromhex('01 03 0b 00 00 01')),7)
-        self.assertEqual(self.service.trace.serial,count)
+        events=[item for item in self.service.trace.items if item['id']>count]
+        self.assertEqual([item['kind'] for item in events],['control_request'])
+        self.assertFalse(self.service.connected)
 
     async def test_save_connection_does_not_switch_until_explicit_connect(self):
         old=self.service.transport
@@ -80,7 +82,7 @@ class ConnectionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.request('POST','/api/connection/connect',{'mode':'sim'})
         self.assertIsNot(self.service.controller,old)
         self.assertTrue(old._closed)
-        self.assertFalse(self.service.controller.armed)
+        self.assertTrue(self.service.controller.driver.expected_words)
         self.assertFalse(self.service.controller.trusted)
         self.assertIsNone(self.service.lease)
         self.assertFalse(self.service.manual_active)
@@ -126,7 +128,7 @@ class ConnectionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await self.request('POST','/api/connection/connect',dict(mode='real',host='192.0.2.55',confirm_real=True))
         self.assertEqual(self.service.config.mode,'real')
         self.assertFalse(self.service.config.motion_profile_verified)
-        self.assertFalse(self.service.controller.armed)
+        self.assertTrue(self.service.controller.driver.expected_words)
         self.assertFalse(self.service.controller.trusted)
         requests=[bytes.fromhex(item['frame']) for item in transports[0].trace.items if item['kind']=='tx']
         self.assertTrue(requests)

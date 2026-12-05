@@ -60,7 +60,7 @@ class Config:
     limit_margin_cm: float = 0.1
     motion_profile_verified: bool = False
     max_move_pulse: int = 2860000
-    deadman_s: float = 1.0
+    deadman_s: float = 1.5
     poll_s: float = 0.2
     startup_grace_s: float = 2.0
     stall_s: float = 0.8

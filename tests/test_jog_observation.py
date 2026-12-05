@@ -18,6 +18,7 @@ class JogObservationTests(unittest.IsolatedAsyncioTestCase):
         self.sim=self.s.transport
         self.sim.inject('physical_cm',5)
         await self.c.arm()
+        await self.c.observe()
 
     async def asyncTearDown(self):
         self.sim.faults.update(offline=False,stall=False)
@@ -126,12 +127,20 @@ class JogObservationTests(unittest.IsolatedAsyncioTestCase):
         await self.c.stop()
         self.assertIsNone(self.sim.motion)
 
-    async def test_physical_limit_still_stops_after_notice(self):
+    async def test_drive_limit_holds_after_notice_without_controller_stop(self):
         await self.no_motion()
-        self.sim.inject('physical_cm',self.sim.config.travel_cm+1)
-        await self.c._monitor_motion(await self.c.observe())
-        self.assertTrue(self.c.pending_stop)
-        await self.c._confirm_stop()
+        self.sim.inject('stall',False)
+        self.sim.physical=self.sim.upper_switch
+        before=self.commands()
+        sample=await self.c.observe()
+        await self.c._monitor_motion(sample)
+        self.assertTrue(sample['upper_limit'])
+        self.assertEqual(sample['speed_rpm'],0)
+        self.assertEqual(self.sim.physical,self.sim.upper_switch)
+        self.assertFalse(self.c.pending_stop)
+        self.assertEqual(self.c.intent,'hold')
+        self.assertEqual(self.commands(),before)
+        await self.c.command(dict(action='stop',intent_id='hold'))
         self.assertIsNone(self.sim.motion)
 
     async def test_heartbeat_timeout_still_stops_after_notice(self):

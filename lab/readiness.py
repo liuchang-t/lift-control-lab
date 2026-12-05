@@ -1,5 +1,5 @@
 """Read-only operator guidance; execution guards remain authoritative."""
-from .alarms import blocked, jog_blocked, home_blocked
+from .alarms import blocked, home_blocked
 
 
 def build_readiness(service, client):
@@ -22,8 +22,7 @@ def build_readiness(service, client):
     online = bool(snapshot.get('online'))
     pending = bool(data.get('pending_stop'))
     moving = bool(getattr(ctrl, 'mode', None))
-    armed = bool(data.get('armed'))
-    estop = bool(data.get('estop_latched') or data.get('estop_active'))
+    estop = bool(data.get('software_estop_locked') or data.get('estop_active'))
     trusted = bool(data.get('position_trusted'))
     reference_pending = bool(data.get('position_reference',{}).get('pending_verification'))
     alarm = data.get('alarm', {})
@@ -62,18 +61,17 @@ def build_readiness(service, client):
 
     check('online', '反馈在线', online, '反馈必须新鲜；失联先检查通信，再等待停止确认。')
     check('stopped', '停止指令已应答' if data.get('stop_confirmation')=='ack' else '停止已确认', not pending, '停止未确认时不要重新启动；现场需使用独立硬急停。')
-    check('manual', '正常流程控制', not manual, '这些条件用于普通运动，不限制手动发送；结束手动并重新检查后可恢复基础点动。')
+    check('manual', '正常流程控制', not manual, '这些条件用于普通运动，不限制手动发送；结束手动后可恢复基础点动。')
     check('eeprom', 'P0C-13 = 0', eeprom_ok, '请人工核实 EEPROM 设置；故障复位不能代替此项。')
     check('limits', '限位信号有效', valid_di, '检查 DI4/DI5 功能、极性和实际开关；不能靠复位绕过限位。')
     check('alarm', '报警仅提示', True, alarm.get('advice', '等待报警状态。'))
     check('storage', '配置有效', storage_ok, getattr(ctrl, 'storage_error', '') or '速度与配置已加载。')
     check('units', '驱动/配置换算一致', unit_ok,
           '连接后和运动前读取每转指令数、编码器及电子齿轮；数值一致不等于已核实机械导程或实际生效。')
-    check('armed', '设备检查通过', armed, '点击“检查 / 恢复”；通过预检后才允许启动。')
     check('estop', '急停未触发', not estop,
-          '设备已紧急停止：请恢复急停开关，点击“解除急停锁存”，再“检查 / 恢复”。'
+          '急停有效：旋转解除物理急停按钮，或点击页面软件急停按钮解锁；收尾完成后重新手动启动。'
           if estop else '急停未触发。')
-    check('reference', '位置参考可信', trusted, '原参考保留，点击检查 / 恢复核对反馈及参数。' if reference_pending else '仅PP定位需要可信参考；基础点动无需回零。')
+    check('reference', '位置参考可信', trusted, '原参考保留，自动核验反馈及参数核对反馈及参数。' if reference_pending else '仅PP定位需要可信参考；基础点动无需回零。')
     check('pp_speed', 'PP速度非零', pp_ok, 'PP速度为0时不启动定位；修改PP速度并保存。')
     check('pv_speed', '点动速度非零', pv_ok, '点动速度以cm/s保存，按机械比例换算整数rpm写0x4604。')
     check('range', '定位目标范围', trusted,
@@ -85,7 +83,7 @@ def build_readiness(service, client):
         actions.append(dict(id=key, label=label, enabled=bool(enabled), reason=reason))
 
     idle = online and not pending and not moving
-    base = idle and not manual and eeprom_ok and valid_di and storage_ok and unit_ok
+    base = idle and not estop and not manual and eeprom_ok and valid_di and storage_ok and unit_ok
     if manual:
         summary = '手动总线直接收发，普通运动条件不拦截手动指令'
         steps.append('不自动插入停止或复位；实际效果以驱动器反馈为准。')
@@ -96,7 +94,7 @@ def build_readiness(service, client):
         reason = (getattr(service, 'manual_active', None) or {}).get('reason', '')
         if reason:
             steps.append(reason)
-        steps.append('恢复基础点动：结束手动 → 检查 / 恢复；定位另需回零。')
+        steps.append('恢复基础点动：结束手动；定位另需回零。')
         action('stop', '停止')
         action('exit_manual', '结束手动')
     elif pending:
@@ -106,7 +104,7 @@ def build_readiness(service, client):
         action('stop', '再次请求停止')
     elif not online:
         summary = '反馈离线或已过期'
-        steps.append('检查驱动器、串口服务器及通信；恢复后重新检查；基础点动无需回零。')
+        steps.append('检查驱动器、串口服务器及通信；恢复后自动核验；基础点动无需回零。')
     elif moving:
         home_phases = {'preparing':'回零：准备参数与使能给定', 'seeking_lower':'回零：寻找下限位', 'leaving_lower':'回零：脱离下限位', 'settling':'回零：核对完成位、位置和静止'}
         summary = data.get('motion_notice') or (home_phases.get(data.get('home_phase'), '回零进行中') if getattr(ctrl, 'mode', None) == 'home' else '运动进行中')
@@ -117,7 +115,7 @@ def build_readiness(service, client):
         steps.append('当前仅观察反馈，不自动停止或撤销位置参考；需要控制时由你明确发起操作。')
     else:
         if estop:
-            steps.insert(0, '设备已紧急停止：请恢复急停开关，点击“解除急停锁存”，再“检查 / 恢复”。')
+            steps.insert(0, '急停有效：旋转解除物理急停按钮，或点击页面软件急停按钮解锁；收尾完成后重新手动启动。')
         if not eeprom_ok:
             steps.append('人工核实 P0C-13；值为0后再重新检查，不要反复点击故障复位。')
         if not valid_di:
@@ -127,7 +125,7 @@ def build_readiness(service, client):
         if unit_mismatch:
             steps.append('驱动器读回的每转指令关系与配置不一致；查看换算依据，核实 P05-02、电子齿轮和字序，不能仅复位报警继续。')
         elif not unit_ok:
-            steps.append('换算读回未齐或已失效；点击“检查 / 恢复”重新核对，不能用默认比例代替。')
+            steps.append('换算读回未齐或已失效；连接后及动作准备时自动核对，不能用默认比例代替。')
         if not pp_ok:
             steps.append('PP速度为0，定位前设置非零PP速度并保存。')
         if not pv_ok:
@@ -139,26 +137,23 @@ def build_readiness(service, client):
                 steps.append('仅按物理限位允许的反方向点动脱离；不要求回零，不按950/952文字猜测方向。')
             else:
                 steps.append('限位警告保留显示；当前两侧均未触发，可双向点动，无需因警告重新检查；故障复位可选。' if code in (0x950,0x952) else ('先失能，再点击“故障复位”；读回报警确认结果。' if code==0x601 else '可按需点击“故障复位”，实际是否清除以读回为准。'))
-        if not armed and jog_alarm_ok and eeprom_ok and valid_di and storage_ok:
-            steps.append('点击“检查 / 恢复”，解除软件锁定并核对驱动条件。')
-            action('arm', '检查 / 恢复', idle)
         if reference_pending:
-            steps.append('原位置参考保留，当前待核验；点击检查 / 恢复，无需仅因通信异常重新回零。')
-            action('arm', '检查 / 恢复', idle)
+            steps.append('原位置参考保留，当前待核验；自动核验反馈及参数，无需仅因通信异常重新回零。')
+            action('arm', '重新读取', idle)
         elif not trusted and not home_blocked(data):
             if upper:
                 steps.append('上限位有效，先现场检查；当前不能开始负向回零。')
             else:
                 steps.append('基础点动不需要回零；仅自动定位需要建立位置参考。')
-                action('home', '模式17一键回零', base and armed and not home_issue and not home_blocked(data), home_issue)
+                action('home', '模式17一键回零', base and not home_issue and not home_blocked(data), home_issue)
         elif trusted and not in_range and height is not None:
-            key, label = ('min', '全收') if height < lo else ('max', '全升')
+            key, label = ('min', '收拢') if height < lo else ('max', '展开')
             steps.append('当前位置在工作范围外，可设置 %.2f–%.2f cm 内的目标进行PP定位，也可点击“%s”。' % (lo, hi, label))
-            action(key, label, base and armed and pp_ok and not blocked(data, 'up' if key == 'min' else 'down'))
+            action(key, label, base and pp_ok and not blocked(data, 'up' if key == 'min' else 'down'))
         if not steps:
             steps.append('可输入目标高度定位，或按住方向按钮点动；边界处只允许向范围内运动。')
         summary = ('仅允许条件明确的反向脱离' if directional else
-                   '可以进行正常控制' if base and armed and trusted and not code and (pp_ok or pv_ok) else
+                   '可以进行正常控制' if base and trusted and not code and (pp_ok or pv_ok) else
                    '操作条件未齐，请按以下步骤恢复')
     rejection = getattr(service, 'last_rejection', None)
     if rejection and online and valid_di and not upper and not lower and '物理限位禁止该方向' in rejection.get('message',''):
@@ -176,17 +171,14 @@ def build_readiness(service, client):
             hint = '降低对应模式速度，核对独立上下限和驱动器最大速度。'
         if hint:
             steps.insert(0, hint)
-    jog_base = base and armed and pv_ok and not getattr(ctrl,'emergency',False)
-    jog_up = bool(jog_base and not jog_blocked(data,'up'))
-    jog_down = bool(jog_base and not jog_blocked(data,'down'))
+    # Manual JOG delegates limit/alarm handling to the driver. Do not make a
+    # complete preflight or a fresh monitoring snapshot a button prerequisite.
+    jog_base = (service.connected and not pending and not moving and not manual
+                and not getattr(ctrl,'emergency',False) and not data.get('estop_active'))
+    jog_up = jog_down = bool(jog_base)
     if (jog_up or jog_down) and not moving and (not data.get('untracked_motion') or data.get('stop_confirmation')=='ack') and not manual:
         summary = '可以基础点动（无需回零）' if jog_up and jog_down else '仅允许向下点动脱离' if jog_down else '仅允许向上点动脱离'
-    if service.config.mode=='real':
-        actions=[a for a in actions if a['id'] not in ('min','max')]
-        steps=[s for s in steps if '点击“全收”' not in s and '点击“全升”' not in s]
-        if not moving:
-            steps.append('实机PP定位暂未开放；可基础点动或执行模式17回零。')
     return dict(summary=summary, checks=checks, actions=actions, steps=steps,
                 can_jog_up=jog_up,can_jog_down=jog_down,
-                can_move=bool(service.config.mode != 'real' and base and armed and trusted and alarm_ok and pp_ok),
+                can_move=bool(base and trusted and alarm_ok and pp_ok),
                 manual=manual, last_rejection=rejection)

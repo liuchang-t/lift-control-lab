@@ -51,6 +51,8 @@ class Driver:
         self.jog_running = False
         self.jog_enable_epoch = None  # Last acknowledged command, not power-stage feedback.
         self.jog_last_sent = 0.
+        self.home_exit_stage = None
+        self._home_exit_edge_attempted = False
 
     @property
     def bus_enable_owned(self):
@@ -76,7 +78,7 @@ class Driver:
             words=await self.wire.read_registers(0x0D11,2)
             if di is None:
                 di=(await self.wire.read_registers(0x0B03,1))[0]
-            self.force_observed=dict(selection=words[0],given=words[1],di3=(di>>2)&1,
+            self.force_observed=dict(selection=words[0],given=words[1],di3=(di>>2)&1,di_monitor=di,
                                      at=time.monotonic(),epoch=self.transport.epoch)
             self.force_error=''
             return words
@@ -251,7 +253,7 @@ class Driver:
     async def check_active_parameters(self,mode,checkpoint):
         blocks=[(0x4604,1)] if mode=='pv' else [(0x1003,1)]
         if mode=='pp':
-            blocks.extend([(0x100E,2),(0x1019,2),(0x0306,2)])
+            blocks.extend([(0x100E,2),(0x1017,10),(0x0306,2)])
             if self.force_status()['selection'] != 0:
                 raise ParameterChanged('PP运动期间强制DI已改变',False)
 
@@ -282,7 +284,7 @@ class Driver:
               if address in MONITOR_ADDRESSES and address in self.parameter_words]
         return dict(interval_s=MONITOR_INTERVAL,nominal_cycle_s=MONITOR_INTERVAL*len(MONITOR_GROUPS),
                     max_age_s=max(ages) if ages else None,allowed_age_s=MONITOR_MAX_AGE,
-                    notice='活动模式/目标/速度每保护周期核对，其余分块轮转；外部并发写仍有检测延迟，非硬实时互锁。')
+                    notice='展示轮转已暂停；PP/HOME保留控制参数核对，JOG给定按操作读取。')
 
     def require_monitor_fresh(self):
         # Only PP invokes this guard. HOME/JOG parameters are not dependencies
@@ -330,11 +332,28 @@ class Driver:
             message = 'P0C-13 未知：' + ('读取失败：'+self._eeprom_error if self._eeprom_error else '等待读取或观测已过期，请等待重新读取。')
         return dict(value=value, status=status, message=message, observed_age_s=age)
 
+    async def read_input_config(self, refresh=False):
+        # Static input mapping follows actual reads from connection/preflight or
+        # explicit refresh. A newer write ACK invalidates the affected read;
+        # never substitute an ACK for an observed configuration value.
+        monitor = self.transport.registers
+        addresses = range(0x0306, 0x030E)
+        def valid(address):
+            read = monitor.read_words.get(address)
+            write = monitor.write_words.get(address)
+            return (read is not None and read['epoch'] == self.transport.epoch
+                    and not (write and write['epoch'] == self.transport.epoch
+                             and write['serial'] > read['serial']))
+        if refresh or not all(valid(a) for a in addresses):
+            await self._read_words(0x0306, 8)
+        values = [monitor.read_words[a]['value'] for a in addresses]
+        self.wire._limit_switch_config = tuple(values[2:6])
+        self._limit_config_epoch = self.transport.epoch
+        return values
+
     async def sample(self):
         eeprom = await self.read_eeprom_setting()
-        # Fixed mapping is refreshed at connection/check/manual refresh, not every sample.
-        if self._limit_config_epoch != self.transport.epoch:
-            self.wire._limit_switch_config = None
+        input_config = await self.read_input_config()
         value = asdict(await self.wire.read_status())
         # The frozen baseline exposes an unsigned word as percent. Preserve
         # the wire evidence; P0B-02 percent scaling is not established.
@@ -343,16 +362,13 @@ class Driver:
         value['load_percent'] = None
         value['load_scale_verified'] = False
         self._limit_config_epoch = self.transport.epoch
-        await self.wire.read_registers(0x0D0B,1)
         value['eeprom_write'] = eeprom
         value['alarm_raw'] = value['alarm_code']
         value['alarm'] = describe(value['alarm_raw'])
         value['alarm_code'] = value['alarm']['code']
         value['alarm_text'] = value['alarm']['text']
-        di3=await self._read_words(0x0306,2)
-        value['di3_function'],value['di3_logic']=di3
-        di6=await self._read_words(0x030C,2)
-        value['di6_function'],value['di6_logic']=di6
+        value['di3_function'],value['di3_logic']=input_config[:2]
+        value['di6_function'],value['di6_logic']=input_config[6:8]
         # DI6 = FunIN.34 紧急停机（硬件急停按钮）
         value['estop_active'] = bool(
             value['di6_function'] == 34
@@ -382,7 +398,7 @@ class Driver:
         return result
 
     async def preflight(self):
-        self.wire._limit_switch_config = None
+        await self.read_input_config(refresh=True)
         result = {}
         for key, address in [('bus_mode',0x0200), ('word_order',0x0C1A), ('enable_function',0x0306), ('enable_logic',0x0307)]:
             result[key] = (await self.wire.read_registers(address,1))[0]
@@ -431,14 +447,13 @@ class Driver:
         self.jog_context = True
         self.jog_running = False
         checkpoint()
-        words = await self.read_force_inputs()
+        # JOG uses the physical DI path. Read only the selection register,
+        # not a complete status snapshot, and retire a previous manual force.
+        selection = (await self._read_words(0x0D11, 1))[0]
         checkpoint()
-        if words[0] != 0:
-            await self.wire.write_register(0x0D11, 0)
-            await self.read_force_inputs()
+        if selection != 0:
+            await self._write_register(0x0D11, 0)
             checkpoint()
-        if self.force_status()['selection'] != 0:
-            raise LabError('强制DI未解除，禁止点动')
 
     async def jog_speed(self, speed):
         rpm = self.config.units.jog_rpm(self.config.cm(speed))
@@ -447,19 +462,22 @@ class Driver:
         return rpm
 
     async def start_jog(self, speed, direction, checkpoint):
-        data = await self.sample()
+        # Long, field-verified cleanup remains outside the short reservation.
+        if self.home_enable_owned:
+            await self.release_home_enable(checkpoint, cancel=True)
+        async with self.transport.lock.burst():
+            await self._start_jog_burst(speed, direction, checkpoint)
+
+    async def _start_jog_burst(self, speed, direction, checkpoint):
+        # Manual JOG delegates physical limits and alarms to the drive. Only
+        # the owned command transition is prepared; no preflight/status sweep.
         checkpoint()
-        reason = jog_blocked(data, direction)
-        if reason:
-            raise LabError(reason)
-        if data['eeprom_write'] != 0:
-            raise LabError('P0C-13 非0，禁止写入JOG速度')
         await self.prepare_jog(checkpoint)
         await self.jog_speed(speed)
         checkpoint()
         # Read the current command register on every new JOG intent. This
         # chooses whether to send 1; it does not confirm power-stage readiness.
-        current=(await self.wire.read_registers(0x0D0B,1))[0]
+        current=(await self._read_words(0x0D0B,1))[0]
         checkpoint()
         self.trace_jog_command_read(current)
         if current != 1:
@@ -467,11 +485,6 @@ class Driver:
         else:
             self.jog_enable_epoch=self.transport.epoch
         checkpoint()
-        data = await self.sample()
-        checkpoint()
-        reason = jog_blocked(data, direction)
-        if reason or self.force_status()['selection'] != 0:
-            raise LabError(reason or '强制DI已改变，禁止点动')
         # Mark before transmission: an ACK loss still requires JOG stop.
         self.jog_running = True
         await self.jog_command(17 if direction == 'up' else 33, checkpoint)
@@ -482,8 +495,6 @@ class Driver:
         if time.monotonic()-self.jog_last_sent < 1.0:
             return
         checkpoint()
-        if self.force_status()['selection'] != 0:
-            raise LabError('强制DI已改变，停止点动')
         await self.jog_command(17 if direction == 'up' else 33, checkpoint)
         checkpoint()
         self.jog_last_sent = time.monotonic()
@@ -503,6 +514,7 @@ class Driver:
             return value
 
         await step(self.require_units)
+        await step(self.read_input_config, True)
         first = await step(self.sample)
         second = await step(self.sample)
         if abs(first['speed_rpm']) > 1 or abs(second['speed_rpm']) > 1 or abs(first['position_feedback']-second['position_feedback']) > 20:
@@ -578,6 +590,7 @@ class Driver:
             raise LabError('P0C-13 非0，拒绝写入运动参数')
 
     async def home(self, checkpoint, triggered):
+        self.cancel_home_exit()
         self.jog_context = False
         async def step(operation,*args):
             checkpoint()
@@ -585,6 +598,7 @@ class Driver:
             checkpoint()
             return result
         await step(self.require_units)
+        await step(self.read_input_config, True)
         sample=await step(self.sample)
         reason=home_blocked(sample)
         if reason:
@@ -691,11 +705,167 @@ class Driver:
                 return
             await asyncio.sleep(min(.05,deadline-time.monotonic()))
 
+    async def read_stop_feedback(self):
+        rpm=signed_word((await self._read_words(0x0B00,1))[0])
+        position=registers_to_int32_le_word(await self._read_words(0x0B07,2))
+        alarm=(await self._read_words(0x0B22,1))[0]
+        return dict(speed_rpm=rpm,position_feedback=position,alarm_code=describe(alarm)['code'])
+
+    async def stop_feedback_pair(self, checkpoint, stationary_samples=None):
+        if stationary_samples is not None:
+            pair,at=stationary_samples
+            age=time.monotonic()-at
+            if 0<=age<=max(self.config.control_latency_s,self.config.poll_s*3):
+                checkpoint()
+                return pair
+        first=await self.read_stop_feedback()
+        checkpoint()
+        second=await self.read_stop_feedback()
+        checkpoint()
+        return first,second
+
+    @property
+    def home_exit_in_progress(self):
+        return self.home_exit_stage not in (None,'done')
+
+    @property
+    def home_exit_complete(self):
+        return self.home_exit_stage=='done'
+
+    def cancel_home_exit(self):
+        # Explicit manual takeover cancels bookkeeping, never sends an old tail.
+        self.home_exit_stage=None
+        self._home_exit_edge_attempted=False
+
+    async def _wait_home_exit_di(self,given,checkpoint):
+        deadline=time.monotonic()+self.config.stop_timeout_s
+        while True:
+            checkpoint()
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise LabError('HOME退出等待DI给定变化超时')
+            di=(await asyncio.wait_for(self._read_words(0x0B03,1),remaining))[0]
+            checkpoint()
+            expected_di3=0 if given==475 else 1
+            if (di>>2)&1==expected_di3 and (given!=475 or not di&32):
+                self.transport.trace.add('home_exit_di_observed',given=given,di=di,
+                                         completion_confirmed=False)
+                return
+            await asyncio.sleep(min(.05,self.config.poll_s,max(0,deadline-time.monotonic())))
+
+    async def _hold_home_exit_given(self,given,checkpoint):
+        duration=self.config.home_enable_hold_s if given==475 else self.config.home_disable_hold_s
+        deadline=time.monotonic()+duration
+        self.transport.trace.add('home_exit_hold',given=given,seconds=duration,
+                                 completion_confirmed=False)
+        while True:
+            checkpoint()
+            words=await self.read_force_inputs()
+            checkpoint()
+            expected=0 if given==475 else 1
+            di=self.force_observed['di_monitor']
+            if words!=[1,given] or (di>>2)&1!=expected or (given==475 and di&32):
+                raise LabError('HOME退出保持期间DI给定或输入变化')
+            feedback=await self.read_stop_feedback()
+            checkpoint()
+            self.transport.trace.add('home_exit_feedback',given=given,**feedback)
+            # Movement is evidence, not a reason to strand the enable edge.
+            if time.monotonic()>=deadline:
+                return
+            await asyncio.sleep(min(.05,deadline-time.monotonic()))
+
+    async def _withdraw_home_exit(self,checkpoint):
+        errors=[]
+        for address,value in ((0x0D12,511),(0x0D11,0)):
+            checkpoint()
+            try:
+                await self._write_register(address,value)
+                checkpoint()
+            except Exception as exc:
+                checkpoint()  # Manual takeover must not execute stale writes.
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        self.home_exit_stage='pv_zero'
+        self.transport.trace.add('home_exit_withdrawn',retry_from='pv_zero',
+                                 force_selection=0,completion_confirmed=False)
+
+    async def terminate_home(self, checkpoint=lambda:None, emergency=True):
+        """Exit HOME after controller stop/cancel; no stationary prerequisite.
+
+        The mode readback is command state, not proof of power-stage disable.
+        Retries after an attempted enable edge withdraw it without replaying it.
+        """
+        checkpoint()
+        if self.home_exit_complete:
+            return True
+        if self.home_exit_stage is None:
+            self.home_exit_stage='prepare'
+        try:
+            if self.home_exit_stage=='withdraw':
+                await self._withdraw_home_exit(checkpoint)
+            if self.home_exit_stage=='prepare':
+                await self._write_register(0x0307,0)
+                checkpoint()
+                self.home_exit_stage='force'
+            if self.home_exit_stage=='force':
+                # A lost response can still leave force DI active.
+                self._home_exit_edge_attempted=True
+                await self._write_register(0x0D11,1)
+                checkpoint()
+                self.home_exit_stage='enable_edge'
+            if self.home_exit_stage=='enable_edge':
+                await self._write_register(0x0D12,475)
+                checkpoint()
+                self.home_exit_stage='enable_hold'
+            if self.home_exit_stage=='enable_hold':
+                await self._wait_home_exit_di(475,checkpoint)
+                await self._hold_home_exit_given(475,checkpoint)
+                checkpoint()
+                self.home_exit_stage='disable'
+            if self.home_exit_stage=='disable':
+                await self._write_register(0x0D12,511)
+                checkpoint()
+                self.home_exit_stage='disable_hold'
+            if self.home_exit_stage=='disable_hold':
+                await self._wait_home_exit_di(511,checkpoint)
+                await self._hold_home_exit_given(511,checkpoint)
+                checkpoint()
+                self.home_exit_stage='pv_zero'
+            if self.home_exit_stage=='pv_zero':
+                await self._write_int32(0x102A,0)
+                checkpoint()
+                self.home_exit_stage='pv_mode'
+            if self.home_exit_stage=='pv_mode':
+                await self._write_register(0x1003,3)
+                checkpoint()
+                self.home_exit_stage='exit'
+            if self.home_exit_stage=='exit':
+                await self._write_register(0x0D11,0)
+                checkpoint()
+                self.jog_enable_epoch=None
+                self.jog_running=False
+                self.jog_context=False
+                self.home_enable_owned=False
+                self.home_exit_stage='done'
+                self.transport.trace.add('home_exit_complete',mode_readback=3,emergency=emergency,
+                                         completion_confirmed=False)
+                return True
+        except (Exception, asyncio.CancelledError):
+            checkpoint()
+            if self._home_exit_edge_attempted:
+                self.home_exit_stage='withdraw'
+                try:
+                    await self._withdraw_home_exit(checkpoint)
+                except Exception:
+                    checkpoint()
+            raise
+
     async def release_home_enable(self, checkpoint=lambda:None, cancel=False, force=False):
         """Compatibility entry point for existing HOME/JOG callers."""
         return await self.release_bus_enable(checkpoint, cancel, force)
 
-    async def release_bus_enable(self, checkpoint=lambda:None, cancel=False, force=False):
+    async def release_bus_enable(self, checkpoint=lambda:None, cancel=False, force=False, stationary_samples=None):
         checkpoint()
         if self._bus_cleanup_tail is not None:
             if self._bus_cleanup_tail[0]==self.transport.epoch:
@@ -711,42 +881,65 @@ class Driver:
         # Only run the experimentally verified transition after stationary feedback.
         self.home_enable_owned=True
         if cancel:
-            checkpoint()
-            await self.wire.write_register(0x0D08,256)
-            checkpoint()
-        first=await self.sample()
-        checkpoint()
-        second=await self.sample()
-        checkpoint()
+            await self.clear_motion_commands(checkpoint)
+        first,second=await self.stop_feedback_pair(checkpoint, stationary_samples)
         if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
             raise StopNotSettled('总线运动失能收尾等待静止，尚未切换强制DI')
         if not force and (first['alarm_code']==0x601 or second['alarm_code']==0x601):
             # Disabling itself can clear 601 on this drive. Reserve that operation
             # for explicit operator disable controls, even if stop began earlier.
             return False
-        for address,value in [(0x0D08,0),(0x0307,0),(0x0D11,1),
-                              (0x0D12,507),(0x0D12,511)]:
-            checkpoint()
-            # Preserve a 601 arriving after the initial stationary samples too.
-            if not force:
-                alarm=(await self._read_words(0x0B22,1))[0]
+        try:
+            for address,value in [(0x0D08,0),(0x0307,0),(0x0D11,1),
+                                  (0x0D12,507),(0x0D12,511)]:
                 checkpoint()
-                if describe(alarm)['code']==0x601:
-                    return False
-            # Each transition must be read from the drive before the next write.
-            # This confirms the register value, not power-stage completion.
-            await self._write_register(address,value)
-            checkpoint()
-            if address==0x0D12 and value==511:
-                self._bus_cleanup_tail=(self.transport.epoch,'hold')
-                return await self._finish_bus_disable(checkpoint, force)
-            if address==0x0D12:
-                await self.wait_home_di3(0 if value==507 else 1,checkpoint)
-                try:
-                    await self.hold_home_di3(value,checkpoint,allow_fault_clear=force)
-                except HomeFaultDeferred:
-                    return False
+                # Preserve a 601 arriving after the initial stationary samples too.
+                if not force:
+                    alarm=(await self._read_words(0x0B22,1))[0]
+                    checkpoint()
+                    if describe(alarm)['code']==0x601:
+                        await self.resume_bus_disable_abort(checkpoint)
+                        return False
+                # Each transition must be read from the drive before the next write.
+                # This confirms the register value, not power-stage completion.
+                if address==0x0D11:
+                    # Record before sending: a lost ACK may still mean force DI is active.
+                    self._bus_cleanup_tail=(self.transport.epoch,'abort_disable')
+                await self._write_register(address,value)
                 checkpoint()
+                if address==0x0D12 and value==511:
+                    self._bus_cleanup_tail=(self.transport.epoch,'hold')
+                    return await self._finish_bus_disable(checkpoint, force)
+                if address==0x0D12:
+                    await self.wait_home_di3(0 if value==507 else 1,checkpoint)
+                    try:
+                        await self.hold_home_di3(value,checkpoint,allow_fault_clear=force)
+                    except HomeFaultDeferred:
+                        self.transport.trace.add('bus_cleanup_alarm',code=0x601,automatic_reset=False)
+                        await self.resume_bus_disable_abort(checkpoint)
+                        return False
+                    checkpoint()
+
+        except Exception:
+            checkpoint()  # A superseding manual intent owns subsequent writes.
+            await self.resume_bus_disable_abort(checkpoint)
+            raise
+
+    async def resume_bus_disable_abort(self, checkpoint=lambda:None):
+        tail=self._bus_cleanup_tail
+        if tail is None or tail[0]!=self.transport.epoch:
+            return
+        if tail[1]=='abort_disable':
+            checkpoint()
+            await self._write_register(0x0D12,511)
+            checkpoint()
+            self._bus_cleanup_tail=(self.transport.epoch,'abort_exit')
+        if self._bus_cleanup_tail[1]=='abort_exit':
+            checkpoint()
+            await self._write_register(0x0D11,0)
+            checkpoint()
+            self._bus_cleanup_tail=(self.transport.epoch,'stationary')
+            self.transport.trace.add('bus_disable_withdrawn',completion_confirmed=False)
 
     async def _finish_bus_disable(self, checkpoint, force=False):
         # Once 511 was acknowledged and read back, retries must never recreate
@@ -754,14 +947,20 @@ class Driver:
         checkpoint()
         deferred=False
         unsettled=None
+        await self.resume_bus_disable_abort(checkpoint)
         if self._bus_cleanup_tail[1]=='hold':
-            await self.wait_home_di3(1,checkpoint)
             try:
+                await self.wait_home_di3(1,checkpoint)
                 await self.hold_home_di3(511,checkpoint,allow_fault_clear=force)
             except StopNotSettled as exc:
                 unsettled=exc
             except HomeFaultDeferred:
                 deferred=True
+            except Exception:
+                checkpoint()
+                self._bus_cleanup_tail=(self.transport.epoch,'abort_exit')
+                await self.resume_bus_disable_abort(checkpoint)
+                raise
             checkpoint()
             self._bus_cleanup_tail=(self.transport.epoch,'exit')
         if self._bus_cleanup_tail[1]=='exit':
@@ -774,10 +973,7 @@ class Driver:
         checkpoint()
         if words!=[0,511]:
             raise LabError('总线运动失能收尾读回不一致，停止状态待确认')
-        first=await self.sample()
-        checkpoint()
-        second=await self.sample()
-        checkpoint()
+        first,second=await self.stop_feedback_pair(checkpoint)
         if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
             raise StopNotSettled('失能给定已撤销，反馈尚未稳定，继续等待静止')
         if deferred or (not force and (first['alarm_code']==0x601 or second['alarm_code']==0x601)):
@@ -803,7 +999,7 @@ class Driver:
     async def stop(self, emergency=False, checkpoint=lambda:None, global_stop=False):
         errors=[]
         # Global buttons always send the documented bus stop, even after JOG.
-        if global_stop or not self.jog_context:
+        if emergency or global_stop or not self.jog_context:
             value=512 if emergency else 256
             request=build_write_single_register(self.config.slave_id,0x0D08,value)
             try:
@@ -845,15 +1041,16 @@ class Driver:
         checkpoint()
         self.transport.trace.add('pp_target_cancelled', position=current)
 
-    async def clear_motion_commands(self, checkpoint=lambda:None):
+    async def clear_motion_commands(self, checkpoint=lambda:None, *, stop_sent=False):
         """Send the field-tested bus stop/clear sequence without a JOG enable request.
 
         The caller separately verifies physical standstill. External continuously
         supplied JOG requests remain the responsibility of their source.
         """
         checkpoint()
-        await self.wire.write_register(0x0D08, 256)
-        checkpoint()
+        if not stop_sent:
+            await self.wire.write_register(0x0D08, 256)
+            checkpoint()
         await self.wire.write_register(0x0D08, 0)
         checkpoint()
         self.jog_running=False

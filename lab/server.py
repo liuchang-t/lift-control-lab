@@ -36,6 +36,7 @@ def make_handler(service,loop,web_root):
             self.handle_request('POST')
 
         def handle_request(self,method):
+            received_timing=dict(epoch_s=time.time(),monotonic_s=time.monotonic())
             path=urlsplit(self.path).path
             try:
                 if method=='GET' and path in ('/','/app.js','/style.css','/log-buffer.js'):
@@ -56,7 +57,8 @@ def make_handler(service,loop,web_root):
                         raise LabError('请求必须是对象',400)
                 else:
                     body={}
-                future=asyncio.run_coroutine_threadsafe(service.request(method,path,body,dict(self.headers)),loop)
+                received_timing.update(body_read_epoch_s=time.time(),body_read_monotonic_s=time.monotonic())
+                future=asyncio.run_coroutine_threadsafe(service.request(method,path,body,dict(self.headers),received_timing=received_timing),loop)
                 result=future.result(timeout=30)
                 self.send(200,result)
             except LabError as exc:

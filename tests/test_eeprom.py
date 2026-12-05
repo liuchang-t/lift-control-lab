@@ -77,8 +77,7 @@ class EepromTests(unittest.IsolatedAsyncioTestCase):
                 frames = [bytes.fromhex(x['frame']) for x in service.trace.items if x['kind']=='tx']
                 self.assertTrue(frames)
                 self.assertTrue(all(frame[1]==3 for frame in frames))
-                with self.assertRaises(LabError):
-                    await service.controller.arm()
+                self.assertTrue((await service.controller.reread())['failures'])
                 self.assertEqual(service.transport.regs[0x0C0D], 1)
             finally:
                 await service.close()

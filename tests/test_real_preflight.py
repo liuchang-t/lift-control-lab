@@ -31,8 +31,10 @@ class RealPreflightTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_eeprom_guard_still_blocks(self):
         self.transport.regs[0x0C0D] = 1
+        report=await self.ctrl.reread()
+        self.assertTrue(any('P0C-13' in x for x in report['failures']))
         with self.assertRaisesRegex(LabError, 'P0C-13'):
-            await self.ctrl.arm(hardware_confirmed=True)
+            await self.ctrl.command(dict(action='home',confirm_homing=True))
         self.assertFalse(self.ctrl.armed)
         self.assertIsNone(self.transport.motion)
 
@@ -44,6 +46,6 @@ class RealPreflightTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_limit_mapping_still_blocks(self):
         self.transport.regs[0x0308] = 0
-        with self.assertRaisesRegex(LabError, 'DI4/DI5'):
-            await self.ctrl.arm(hardware_confirmed=True)
+        report=await self.ctrl.reread()
+        self.assertTrue(any('DI4/DI5' in x for x in report['failures']))
         self.assertIsNone(self.transport.motion)

@@ -54,15 +54,16 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
         await self.c._monitor_motion(await self.c.observe())
         self.assertFalse(self.c.pending_stop)
 
-    async def test_mismatched_950_lower_limit_allows_only_up(self):
+    async def test_mismatched_950_lower_limit_is_left_to_driver(self):
         self.sim.inject('physical_cm',0)
         self.sim.regs[0x0b22]=0xe950
         await self.c.arm()
         self.s.trace.clear()
-        with self.assertRaisesRegex(LabError,'物理限位'):
-            await self.jog('down')
-        self.assertEqual(self.writes(),[])
-        await self.jog('up')
+        await self.jog('down', 'toward-limit')
+        self.assertIn((0x0D0B,33),self.writes())
+        self.assertFalse(self.c.pending_stop)
+        await self.c.stop()
+        await self.jog('up', 'away-from-limit')
         self.assertEqual(self.sim.motion,'up')
 
     async def test_alarm_does_not_gate_explicit_jog_request(self):
@@ -78,9 +79,9 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
         self.sim.inject('physical_cm',0)
         self.sim.regs[0x0b22]=0xe950
         await self.c._monitor_motion(await self.c.observe())
-        self.assertTrue(self.c.pending_stop)
-        await self.c._confirm_stop()
+        self.assertFalse(self.c.pending_stop)
         self.assertTrue(self.c.armed)
+        await self.c.stop()
         await self.jog('up','reverse')
         self.assertEqual(self.sim.motion,'up')
 
@@ -146,7 +147,7 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sim.regs[0x4604],300)
         self.assertFalse(any(a==0x102a for a,v in self.writes()))
 
-    async def test_active_speed_and_force_changes_stop(self):
+    async def test_force_change_still_coordinates_jog_stop(self):
         await self.jog()
         self.sim.regs[0x4604]+=1
         with self.assertRaises(LabError):
@@ -242,17 +243,19 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.c.driver.parameter_words[0x4604]['value'],100)
         self.assertFalse(self.c.trusted)
 
-    async def test_active_jog_speed_change_still_stops_and_disarms(self):
+    async def test_active_jog_does_not_poll_or_gate_external_speed_changes(self):
         await self.jog()
         self.sim.regs[0x4604]+=1
-        await self.c.start()
-        deadline=time.monotonic()+2
-        while self.c.armed or self.c.pending_stop:
-            self.assertLess(time.monotonic(),deadline)
-            await asyncio.sleep(.01)
-        self.assertIn('0x4604',self.c.fault)
+        with patch.object(self.c.driver,'check_active_parameters',side_effect=AssertionError('JOG parameter polling')):
+            await self.c.start()
+            for _ in range(5):
+                await self.c.command(dict(action='heartbeat',intent_id='hold'))
+                await asyncio.sleep(.03)
+            self.assertTrue(self.c.armed)
+            self.assertFalse(self.c.pending_stop)
+            self.assertEqual(self.c.fault,'')
+            await self.c.stop()
         self.assertIsNone(self.sim.motion)
-        with self.assertRaises(LabError): await self.jog('down','after-fault')
 
     async def test_idle_jog_speed_does_not_block_pp_parameter_check(self):
         await self.jog()

@@ -52,18 +52,31 @@ class JogLimitWarningTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.c.pending_stop)
             self.assertEqual(self.sim.motion,'up')
 
-    async def test_physical_limit_stop_escape_then_release_retains_readiness(self):
+    async def test_drive_limit_stops_motion_without_controller_cancelling_hold(self):
         await self.jog('down')
         self.sim.inject('physical_cm',0)
         self.sim.regs[0x0b22]=0xe950
-        await self.c._monitor_motion(await self.c.observe())
-        self.assertTrue(self.c.pending_stop)
-        await self.c._confirm_stop()
-        self.assertTrue(self.c.armed)
-        with self.assertRaisesRegex(LabError,'物理限位'): await self.jog('down','blocked')
+        sample=await self.c.observe()
+        await self.c._monitor_motion(sample)
+        self.assertTrue(sample['lower_limit'])
+        self.assertEqual(sample['speed_rpm'],0)
+        self.assertEqual(self.sim.physical,0)
+        self.assertFalse(self.c.pending_stop)
+        self.assertEqual(self.c.intent,'hold')
+        await self.c.command(dict(action='heartbeat',intent_id='hold'))
+        await self.c.command(dict(action='stop',intent_id='hold'))
+        self.assertIsNone(self.sim.motion)
+        # A new request towards the active limit is sent; the drive still holds.
+        await self.jog('down','at-limit')
+        sample=await self.c.observe()
+        self.assertEqual(sample['speed_rpm'],0)
+        self.assertFalse(self.c.pending_stop)
+        await self.c.command(dict(action='stop',intent_id='at-limit'))
         await self.jog('up','escape')
-        self.sim.inject('physical_cm',.5)
-        await self.c._monitor_motion(await self.c.observe())
+        await asyncio.sleep(.02)
+        sample=await self.c.observe()
+        self.assertGreater(sample['speed_rpm'],0)
+        self.assertGreater(self.sim.physical,0)
         self.assertFalse(self.c.pending_stop)
         self.assertTrue(self.c.armed)
 
@@ -90,7 +103,7 @@ class JogLimitWarningTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.c.armed)
             self.assertEqual(self.c.emergency,emergency)
 
-    async def test_manual_reset_at_active_limit_keeps_direction_protection(self):
+    async def test_manual_reset_at_active_limit_allows_jog_request(self):
         self.sim.inject('physical_cm',0)
         self.sim.regs[0x0b22]=0xe950
         await self.c.reset_fault({'confirm_reset':True})

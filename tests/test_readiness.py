@@ -43,6 +43,7 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.sim.inject('physical_cm', height)
         await self.ctrl.observe()
         await self.ctrl.arm()
+        await self.ctrl.observe()
         self.ctrl.trusted = True
         self.ctrl.home_status = 'complete'
 
@@ -52,7 +53,31 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view['summary'])
         self.assertTrue(view['steps'])
         self.assertTrue(any(not check['ok'] for check in view['checks']))
-        self.assertFalse(self.actions().get('home', {}).get('enabled', False))
+        self.assertTrue(self.actions().get('home', {}).get('enabled', False))
+
+    async def test_manual_jog_does_not_require_full_preflight_or_fresh_snapshot(self):
+        self.ctrl.armed = False
+        self.ctrl.trusted = False
+        self.ctrl.sample_at = 0
+        self.ctrl.storage_error = '配置记录不可用'
+        self.ctrl.driver.parameters.clear()
+        self.assertTrue(self.view()['can_jog_up'])
+        self.assertTrue(self.view()['can_jog_down'])
+
+    async def test_manual_jog_delegates_limit_and_alarm_decisions_to_driver(self):
+        for position, code in ((-1, 0x950), (181, 0x952), (10, 0x620)):
+            self.sim.inject('physical_cm', position)
+            self.sim.inject('alarm', code)
+            await self.ctrl.observe()
+            self.assertTrue(self.view()['can_jog_up'])
+            self.assertTrue(self.view()['can_jog_down'])
+
+    async def test_manual_jog_keeps_stop_and_software_latch_coordination(self):
+        self.ctrl.pending_stop = True
+        self.assertFalse(self.view()['can_jog_up'])
+        self.ctrl.pending_stop = False
+        self.ctrl.emergency = True
+        self.assertFalse(self.view()['can_jog_down'])
 
     async def test_home_is_available_without_a_trusted_reference(self):
         await self.ctrl.arm()
@@ -68,13 +93,15 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(actions.get('down', {}).get('enabled', False))
         self.assertTrue(self.view()['steps'])
 
-    async def test_emergency_stop_preserves_reference_but_requires_arm(self):
+    async def test_emergency_stop_preserves_reference_but_requires_button_unlock(self):
         await self.prepared()
         await self.ctrl.stop(emergency=True)
         self.assertTrue(self.ctrl.trusted)
         self.assertFalse(self.view()['can_move'])
-        self.assertTrue(self.actions().get('arm', {}).get('enabled', False))
+        self.assertFalse(self.actions().get('arm', {}).get('enabled', False))
         self.assertFalse(self.actions().get('up', {}).get('enabled', False))
+        await self.ctrl.reset_estop()
+        self.assertTrue(self.view()['can_move'])
 
     async def test_cancelled_homing_requires_home_again(self):
         await self.prepared()
@@ -220,7 +247,7 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.actions().get('min', {}).get('enabled', False))
         self.assertFalse(self.view()['can_move'])
 
-    async def test_real_home_offered_but_pp_remains_unavailable(self):
+    async def test_real_home_offered_and_pp_uses_same_reference_conditions(self):
         await self.ctrl.arm()
         self.service.config.mode = 'real'  # Simulator transport stays unchanged; no real I/O.
         self.assertTrue(self.actions().get('home', {}).get('enabled', False))
@@ -245,3 +272,12 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+
+    async def test_real_pp_ready_without_legacy_checked_flag(self):
+        await self.prepared(2)
+        self.service.config.mode='real'
+        self.ctrl.armed=False
+        self.assertTrue(self.view()['can_move'])
+        self.assertFalse(any('暂未开放' in s for s in self.view()['steps']))
+        self.assertFalse(any(c['id']=='armed' for c in self.view()['checks']))

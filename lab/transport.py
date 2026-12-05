@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import struct
 import time
 from collections import deque
 from baseline.lift_modbus import append_crc, validate_crc, int32_to_registers_le_word, registers_to_int32_le_word
 from .units import integer
 from .registers import RegisterMonitor
+from .bus_scheduler import BusScheduler
+
+request_trace_context = contextvars.ContextVar("request_trace_context", default=None)
 
 
 def guarded_send(transport, request, before_send):
@@ -29,7 +33,8 @@ class Trace:
 
     def add(self, kind, **fields):
         self.serial += 1
-        self.items.append(dict(id=self.serial, at=time.time(), kind=kind, **fields))
+        fields = dict(request_trace_context.get() or {}, **fields)
+        self.items.append(dict(id=self.serial, at=time.time(), monotonic_s=time.monotonic(), kind=kind, **fields))
 
     def tail(self, after=0):
         return dict(items=[item for item in self.items if item['id'] > after],
@@ -44,7 +49,7 @@ class Trace:
 class TcpTransport:
     def __init__(self, config, trace):
         self.config, self.trace = config, trace
-        self.lock = asyncio.Lock()
+        self.lock = BusScheduler()
         self.reader = self.writer = None
         self.epoch = 0
         self.registers = RegisterMonitor()
@@ -67,7 +72,7 @@ class TcpTransport:
 
     async def transaction(self, request, expected_length, before_send=None):
         before_send = guarded_send(self, request, before_send)
-        async with self.lock:
+        async with self.lock.transaction(request):
             if not self.active:
                 raise ConnectionError("连接已主动断开，请显式连接")
             if before_send:
@@ -76,7 +81,10 @@ class TcpTransport:
                 return await asyncio.wait_for(self._exchange(request, expected_length, before_send), self.config.timeout)
             except BaseException as exc:
                 self.trace.add("error", error=type(exc).__name__)
-                await self.close()
+                # A pre-send read may have yielded its slot to a stop. Cancelling
+                # that queued read must not close the stop's active connection.
+                if self.lock.owned_by(asyncio.current_task()):
+                    await self.close()
                 raise
 
     async def _exchange(self, request, expected_length, before_send=None):
@@ -85,6 +93,9 @@ class TcpTransport:
         if self.writer is None:
             self.reader, self.writer = await asyncio.open_connection(self.config.host, self.config.port)
             self.epoch += 1
+        if not self.active:
+            raise ConnectionError("连接已主动断开，请显式连接")
+        await self.lock.before_frame()
         if not self.active:
             raise ConnectionError("连接已主动断开，请显式连接")
         if before_send:
@@ -120,7 +131,7 @@ class Simulator:
     def __init__(self, config, trace):
         self.config, self.trace = config, trace
         self.epoch = 1
-        self.lock = asyncio.Lock()
+        self.lock = BusScheduler()
         self.registers = RegisterMonitor()
         self.active = True
         self.physical = 0.0
@@ -133,6 +144,8 @@ class Simulator:
         self.home_attained = False
         self.home_started = None
         self.home_phase = None
+        self.home_paused_phase = None
+        self._home_estop_last = False
         self.lower_active = True
         self.last = time.monotonic()
         self.regs = {0x4604:100,0x0D11:0,0x0D12:511,0x0200: 9, 0x1003: 3, 0x0C0D: 0, 0x0C1A: config.low_word_setting,
@@ -154,6 +167,7 @@ class Simulator:
         self.faults = {"offline": False, "stall": False, "lost_start_ack": False,
                        "lost_stop": 0, "delay_ms": 0, "write_failure": -1,
                        "home_never_complete": False, "home_stale_complete": False,
+                       "home_resume_after_stop": False,
                        "reset_failure": False, "alarm_persistent": False}
 
     @property
@@ -168,6 +182,22 @@ class Simulator:
     def tick(self):
         now = time.monotonic()
         elapsed, self.last = min(now-self.last, 1.0), now
+        # Opt-in regression model for the observed HOME resume on DI6 release.
+        # It is not a general DS2 firmware model; default simulator behavior stays unchanged.
+        if self.faults['home_resume_after_stop']:
+            forced=self.regs.get(0x0D11) in (1,3)
+            low=not bool(self.regs.get(0x0D12,511)&(1<<5)) if forced else bool(getattr(self,'estop_low',False))
+            active=self.regs.get(0x030C)==34 and (low if self.regs.get(0x030D,0)==0 else not low)
+            if active:
+                if self.motion=='home':
+                    self.home_paused_phase=self.home_phase
+                    self.motion=self.home_phase=None
+                self.regs[0x0B22]=0xE900
+            elif self._home_estop_last and self.home_paused_phase and self.regs.get(0x1003)==6 and self.enabled:
+                self.motion='home'
+                self.home_phase=self.home_paused_phase
+                self.home_paused_phase=None
+            self._home_estop_last=active
         speed = 0
         if self.enabled and self.motion and not self.faults["stall"]:
             if self.motion == 'home':
@@ -234,6 +264,8 @@ class Simulator:
             self.enabled, self.motion = False, None
             self.home_attained=False
             self.home_phase=None
+            self.home_paused_phase=None
+            self._home_estop_last=False
             self.home_started=None
             self.epoch += 1
         elif name == "alarm":
@@ -259,7 +291,7 @@ class Simulator:
 
     async def transaction(self, request, expected_length, before_send=None):
         before_send = guarded_send(self, request, before_send)
-        async with self.lock:
+        async with self.lock.transaction(request):
             if not self.active:
                 raise ConnectionError("连接已主动断开，请显式连接")
             if before_send:
@@ -311,12 +343,18 @@ class Simulator:
                 self.enabled=True
             # Writing polarity back to zero alone does not release S-ON.
             if address == 0x0D12 and self.regs[0x0D11] in (1,3):
-                self.enabled = values[0] == 507
+                self.enabled = not bool(values[0] & (1 << 2))
                 if not self.enabled:
                     self.home_son_latched = False
                 if not self.enabled:
                     self.motion = None
                     self.home_phase=None
+            if address == 0x1003 and values[0] != 6 and self.faults['home_resume_after_stop']:
+                self.home_paused_phase=None
+                if self.motion=='home':
+                    self.motion=None
+                self.home_phase=None
+                self.home_started=None
             if address == 0x0D01:
                 if not self.faults['alarm_persistent'] and not (self.regs[0x0B22] in (0x601,0xE601) and (self.enabled or self.home_son_latched)):
                     self.regs[0x0B22] = 0
@@ -324,6 +362,8 @@ class Simulator:
                 self.jog_active=False
                 value = values[0]
                 if value in (256, 512):
+                    if self.faults['home_resume_after_stop'] and self.motion=='home':
+                        self.home_paused_phase=self.home_phase
                     self.motion = None
                     self.home_phase=None
                 elif value in (16, 32):
@@ -336,6 +376,7 @@ class Simulator:
                         self.motion=None
                     else:
                         self.motion='home'
+                        self.home_paused_phase=None
                         self.home_phase='release' if self.lower_active else 'seek'
                         self.home_started=time.monotonic()
                         self.home_attained=bool(self.faults['home_stale_complete'])

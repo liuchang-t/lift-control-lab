@@ -87,3 +87,14 @@ class StopProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.armed and self.c.trusted)
         self.assertEqual(self.c.state,'STOPPING')
         self.assertEqual(self.c.fault,'')
+
+    async def test_pending_force_withdrawal_runs_even_while_feedback_is_moving(self):
+        self.s.transport.regs[0x0d11]=1
+        self.s.transport.regs[0x0d12]=507
+        self.c.driver._bus_cleanup_tail=(self.s.transport.epoch,'abort_disable')
+        self.c._stop_intent(emergency=True)
+        self.assertFalse(await self.c._confirm_stop())
+        self.assertEqual(self.s.transport.regs[0x0d12],511)
+        self.assertEqual(self.s.transport.regs[0x0d11],0)
+        self.assertTrue(self.c.pending_stop)
+        self.c.driver.release_bus_enable.assert_not_awaited()

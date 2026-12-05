@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from lab.model import Config, LabError
-from lab.registers import MONITOR_GROUPS, polling_policy
+from lab.registers import polling_policy
 from lab.service import Service
 
 
@@ -59,16 +59,16 @@ class ParameterMonitorTests(unittest.IsolatedAsyncioTestCase):
                 await self.ctrl.driver.verify_before_motion()
             self.sim.regs[address]=old
 
-    async def test_fixed_parameters_are_not_background_polled(self):
+    async def test_display_and_fixed_parameters_are_not_background_polled(self):
         self.service.trace.clear()
-        for _ in range(len(MONITOR_GROUPS)):
-            self.ctrl.driver.monitor_last=0
-            await self.ctrl.driver.monitor_parameter_turn()
-            await self.ctrl.observe()
+        await asyncio.sleep(.15)
         frames=[bytes.fromhex(x['frame']) for x in self.service.trace.items if x['kind']=='tx']
         addresses={int.from_bytes(f[2:4],'big') for f in frames if f[1]==3}
-        self.assertFalse(addresses & {0x001F,0x0502,0x0507,0x0202,0x0308})
-        self.assertTrue({0x0D0B,0x0B03,0x0306}.issubset(addresses))
+        self.assertFalse(addresses & {0x001F,0x0502,0x0507,0x0202,0x0308,
+                                     0x0D0B,0x0306,0x030C,0x1003,0x100E,
+                                     0x1017,0x1023,0x4604})
+        self.assertIn(0x0B03,addresses)
+        self.assertIn(0x0B07,addresses)
 
     async def test_own_running_speed_write_updates_expected_after_readback(self):
         await self.move()
@@ -92,8 +92,7 @@ class ParameterMonitorTests(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_reference_change_is_detected_on_check(self):
         self.service.trace.clear()
         self.sim.regs[0x0502]+=1
-        with self.assertRaises(LabError):
-            await self.ctrl.arm()
+        self.assertTrue((await self.ctrl.reread())['failures'])
         self.assertFalse(self.ctrl.trusted)
         self.assertFalse(self.ctrl.armed)
         frames=[bytes.fromhex(x['frame']) for x in self.service.trace.items if x['kind']=='tx']
@@ -120,12 +119,29 @@ class ParameterMonitorTests(unittest.IsolatedAsyncioTestCase):
         frames=[bytes.fromhex(x['frame']) for x in self.service.trace.items if x['kind']=='tx']
         self.assertTrue(all(frame[1]==3 for frame in frames))
 
-    async def test_monitor_age_failure_stops_without_accepting_new_baseline(self):
+    async def test_pp_control_refreshes_old_cache_without_display_rotation(self):
         await self.move()
         for item in self.ctrl.driver.parameter_words.values():
             item['at']-=20
-        await self.until(lambda:not self.ctrl.armed and self.sim.motion is None)
-        self.assertIn('12秒',self.ctrl.fault)
+        async def display_rotation_forbidden(*args,**kwargs):
+            self.fail('display-only rotation must remain suspended')
+        self.ctrl.driver.monitor_parameter_turn=display_rotation_forbidden
+        await asyncio.sleep(.15)
+        self.assertTrue(self.ctrl.armed)
+        self.assertEqual(self.ctrl.state,'MOVING')
+        self.ctrl.driver.require_monitor_fresh()
+        now=time.monotonic()
+        for address in (0x1003,0x100E,0x100F,*range(0x1017,0x1021)):
+            self.assertLess(now-self.ctrl.driver.parameter_words[address]['at'],12)
+
+    async def test_pp_stale_cache_guard_remains_if_control_read_did_not_refresh(self):
+        from lab.driver import ParameterChanged
+        await self.move()
+        expected=dict(self.ctrl.driver.expected_words)
+        self.ctrl.driver.parameter_words[0x1017]['at']-=20
+        with self.assertRaisesRegex(ParameterChanged,'12秒'):
+            self.ctrl.driver.require_monitor_fresh()
+        self.assertEqual(self.ctrl.driver.expected_words,expected)
 
     async def test_before_motion_check_catches_idle_parameter_change(self):
         self.sim.regs[0x101D]+=1
@@ -136,7 +152,7 @@ class ParameterMonitorTests(unittest.IsolatedAsyncioTestCase):
 
     def test_polling_labels_expose_trigger_and_home_semantics(self):
         self.assertEqual(polling_policy(0x0D08)['polling_kind'],'command')
-        self.assertIn('HOME',polling_policy(0x1024)['polling_label'])
+        self.assertIn('HOME',polling_policy(0x1024,'home')['polling_label'])
         self.assertEqual(polling_policy(0x0502)['polling_kind'],'on_demand')
 
 

@@ -46,8 +46,12 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.driver,'hold_home_di3',side_effect=move):
             with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
         self.assertTrue(self.driver.bus_enable_owned)
-        self.assertIsNone(self.driver._bus_cleanup_tail)
+        self.assertEqual(self.driver._bus_cleanup_tail[1],'stationary')
+        self.assertEqual(self.sim.regs[0x0d12],511)
+        self.assertEqual(self.sim.regs[0x0d11],0)
         self.assertEqual(self.driver.home_cleanup_serial,0)
+        self.assertTrue(await self.driver.release_bus_enable())
+        self.assertEqual(self.writes().count((0x0d12,507)),1)
 
     async def test_manual_ownership_handover_clears_pending_tail(self):
         self.driver._bus_cleanup_tail=(self.sim.epoch,'stationary')
@@ -72,13 +76,13 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes().count((0x0d12,507)),1)
 
     async def test_feedback_motion_after_force_exit_keeps_waiting_without_507(self):
-        original=self.driver.sample
+        original=self.driver.read_stop_feedback
         async def moving():
             data=await original()
             if self.driver._bus_cleanup_tail and self.driver._bus_cleanup_tail[1]=='stationary':
                 data['speed_rpm']=2
             return data
-        with patch.object(self.driver,'sample',side_effect=moving):
+        with patch.object(self.driver,'read_stop_feedback',side_effect=moving):
             with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
             with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
         self.assertEqual(self.sim.regs[0x0d11],0)
@@ -114,3 +118,44 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(x['kind']=='home_di3_hold_elapsed' and x.get('given')==511 for x in self.trace.items))
         self.assertTrue(await self.driver.release_bus_enable())
         self.assertEqual(self.writes().count((0x0d12,507)),1)
+
+    async def test_507_error_with_disconnect_retains_withdrawal_and_never_reenables(self):
+        original=self.driver._write_register
+        async def fail_disable(address,value):
+            if (address,value)==(0x0d12,511):raise TimeoutError('disconnected')
+            return await original(address,value)
+        async def moving(*args,**kwargs):raise StopNotSettled('moving')
+        with patch.object(self.driver,'hold_home_di3',side_effect=moving), patch.object(self.driver,'_write_register',side_effect=fail_disable):
+            with self.assertRaises(TimeoutError):await self.driver.release_bus_enable()
+        self.assertEqual(self.driver._bus_cleanup_tail[1],'abort_disable')
+        self.assertEqual(self.sim.regs[0x0d12],507)
+        await self.driver.resume_bus_disable_abort()
+        self.assertEqual(self.sim.regs[0x0d11],0)
+        self.assertEqual(self.sim.regs[0x0d12],511)
+        self.assertEqual(self.writes().count((0x0d12,507)),1)
+
+    async def test_force_selection_ack_loss_still_withdraws(self):
+        original=self.driver._write_register
+        async def lost(address,value):
+            await original(address,value)
+            if (address,value)==(0x0d11,1):raise TimeoutError('force ACK lost')
+        with patch.object(self.driver,'_write_register',side_effect=lost):
+            with self.assertRaises(TimeoutError):await self.driver.release_bus_enable()
+        self.assertEqual(self.sim.regs[0x0d11],0)
+        self.assertEqual(self.sim.regs[0x0d12],511)
+        self.assertNotIn((0x0d12,507),self.writes())
+
+    async def test_manual_takeover_prevents_old_transition_continuing(self):
+        from lab.controller import MotionCancelled
+        cancelled=False
+        def checkpoint():
+            if cancelled:raise MotionCancelled('manual takeover')
+        async def takeover(*args,**kwargs):
+            nonlocal cancelled
+            cancelled=True
+            self.driver.bus_enable_owned=False
+            raise MotionCancelled('manual takeover')
+        with patch.object(self.driver,'hold_home_di3',side_effect=takeover):
+            with self.assertRaises(MotionCancelled):await self.driver.release_bus_enable(checkpoint)
+        self.assertIsNone(self.driver._bus_cleanup_tail)
+        self.assertNotIn((0x0d12,511),self.writes())

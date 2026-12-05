@@ -73,7 +73,7 @@ for address,width,*_ in CATALOG:
     else:
         REFRESH_GROUPS.append((address,width))
 
-# Each background turn reads one bounded block after fresh protection feedback.
+# Parameter blocks for explicit/preflight reads; display rotation is suspended.
 # Addresses are contiguous only where the manual defines all covered words.
 STATIC_GROUPS = [(0x0C1A,1),(0x001F,2),(0x0502,2),(0x0507,4),
                  (0x0200,1),(0x0202,1),(0x0306,8),(0x1010,2),(0x1016,1)]
@@ -86,24 +86,24 @@ REFERENCE_ADDRESSES = {0x0202,0x1016,0x0C1A,0x001F,0x0020,0x0502,0x0503,0x0507,0
                        0x1010,0x1011}
 
 
-def polling_policy(address):
-    if address in (0x0307,0x030C,0x030D,0x0B00,0x0B02,0x0B03,0x0B04,0x0B07,0x0B22,0x0C0D,0x0D0B,0x0D11,0x0D12):
-        return dict(polling_kind='fast',polling_label='保护轮询',interval_s=None,
-                    polling_notice='每个保护采样周期读取；周期由poll_s与总线响应决定，失鲜会停机。')
-    if address in (0x1003,0x100E,0x1019,0x102A,0x4604):
-        return dict(polling_kind='active',polling_label='运动快核对 / 空闲轮转',interval_s=None,
-                    polling_notice='运动时每个保护周期核对模式、活动PP目标及当前速度；其它时候低频轮转。')
-    if address in (0x1023,0x1024,0x1026,0x1028):
-        return dict(polling_kind='active',polling_label='HOME快核对 / 空闲轮转',interval_s=None,
-                    polling_notice='HOME期间每个保护周期核对回零模式、速度和加速度；其它时候低频轮转。')
-    if address in MONITOR_ADDRESSES:
-        return dict(polling_kind='slow',polling_label='低频轮转',interval_s=MONITOR_INTERVAL*len(MONITOR_GROUPS),
-                    polling_notice='每0.5秒最多一块，名义全轮%s秒；控制序列和总线忙时让行，PP运动监视超过12秒未更新则停止；HOME独立核对活动参数，JOG不依赖整轮参数刷新。'%(MONITOR_INTERVAL*len(MONITOR_GROUPS)))
+def polling_policy(address, active_mode=None):
+    if address in (0x0B00,0x0B02,0x0B03,0x0B04,0x0B07,0x0B22,0x0C0D,0x0D11,0x0D12):
+        return dict(polling_kind='fast',polling_label='控制反馈轮询',interval_s=None,
+                    polling_notice='按控制采样周期读取，周期由poll_s与总线响应决定。')
+    active_addresses = set()
+    if active_mode == 'pp':
+        active_addresses = {0x1003,0x100E,*range(0x1017,0x1021)}
+    elif active_mode == 'home':
+        active_addresses = {0x1003,*range(0x1023,0x102A)}
+    if address in active_addresses:
+        mode_label = 'PP' if active_mode == 'pp' else 'HOME'
+        return dict(polling_kind='active',polling_label=mode_label+'控制核对',interval_s=None,
+                    polling_notice=mode_label+'运行期间按控制周期读取；空闲不执行展示轮转。')
     if 0x0D00<=address<0x0E00:
         return dict(polling_kind='command',polling_label='命令读回 / 手动刷新',interval_s=None,
-                    polling_notice='触发寄存器可能自清零；主值为03读回，发送与ACK另列。读回不是持续状态或动作完成反馈。')
-    return dict(polling_kind='on_demand',polling_label='动作检查 / 手动刷新',interval_s=None,
-                polling_notice='连接预检或显式刷新时读取，不声称实时轮询；驱动软限位仍只读且行为待实机验证。')
+                    polling_notice='按操作读取；主值为03读回，发送与ACK另列。读回不是持续状态或动作完成反馈。')
+    return dict(polling_kind='on_demand',polling_label='按需读取 / 手动刷新',interval_s=None,
+                polling_notice='相关动作或显式刷新时读取；展示轮转已暂停，无固定刷新周期。')
 
 
 class RegisterMonitor:
@@ -158,20 +158,8 @@ class RegisterMonitor:
             complete = all(words)
             coherent = complete and len({(w['epoch'],w['serial']) for w in words}) == 1
             age = max(now-w['at'] for w in words) if complete else None
-            policy = polling_policy(address)
-            active_addresses = {0x1003}
-            if active_mode == 'pp':
-                active_addresses.update((0x100E,0x1019))
-            elif active_mode == 'pv':
-                active_addresses={0x4604}
-            elif active_mode == 'home':
-                active_addresses.update((0x1023,0x1024,0x1026,0x1028))
-            if policy['polling_kind'] == 'fast' or (active_mode and address in active_addresses):
-                threshold = stale_after
-            elif policy['polling_kind'] in ('slow','active'):
-                threshold = MONITOR_MAX_AGE
-            else:
-                threshold = None  # On-demand readings and command readbacks have no refresh schedule.
+            policy = polling_policy(address,active_mode)
+            threshold = stale_after if policy['polling_kind'] in ('fast','active') else None
             pending_readback=any(self.write_words.get(address+i,{}).get('epoch')==epoch and
                                  (not words[i] or self.write_words[address+i]['serial']>words[i]['serial'])
                                  for i in range(width))

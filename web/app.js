@@ -7,12 +7,12 @@ let editingMechanical=false,unitVerification=null;
 let connection={connected:false,state:'unknown',mode:'real',current:{},saved:{}},connectionBusy=false,connectionFieldsDirty=false,connectionLoaded=false,connectionRevision=0;
 const baseline=()=>live.implementation==='baseline'||config.implementation==='baseline';
 function notify(message){lastNotice=message;$('rejection').textContent=message;$('rejection').hidden=!message;}
-async function api(path,body,keepalive=false){
+async function api(path,body,keepalive=false,signal){
   const headers={'X-Patrol-Client-Id':clientId};if(body!==undefined)headers['Content-Type']='application/json';
-  const response=await fetch(path,{method:body===undefined?'GET':'POST',headers,body:body===undefined?undefined:JSON.stringify(body),keepalive});
+  const response=await fetch(path,{method:body===undefined?'GET':'POST',headers,body:body===undefined?undefined:JSON.stringify(body),keepalive,signal});
   const value=await response.json();if(!response.ok)throw new Error(value.detail||response.status);return value;
 }
-const control=(body,keepalive=false)=>{if(!connection.connected)throw new Error('尚未连接：选择连接模式后点击顶部“连接”。');return api('/api/devices/lift_pole_1/lift/control',body,keepalive);};
+const control=(body,keepalive=false,signal)=>{if(!connection.connected)throw new Error('尚未连接：选择连接模式后点击顶部“连接”。');return api('/api/devices/lift_pole_1/lift/control',{...body,request_id:crypto.randomUUID(),client_timing:{...body.client_timing,sent:browserTiming('send')}},keepalive,signal);};
 function click(id,fn){$(id).addEventListener('click',async()=>{try{await fn();await refreshReadiness();}catch(e){notify(e.message);await refreshReadiness();}});}
 let confirmResolve=null;
 function ask(title,text){
@@ -23,22 +23,30 @@ function ask(title,text){
 function settleConfirmation(value){$('confirmPanel').hidden=true;if(confirmResolve){confirmResolve(value);confirmResolve=null;}}
 click('confirmYes',()=>settleConfirmation(true));click('confirmNo',()=>settleConfirmation(false));
 const holds=new Set();
+function browserTiming(event){return {event,epoch_ms:Date.now(),performance_ms:performance.now(),time_origin_ms:performance.timeOrigin};}
 function bindHold(button,action){
-  let intent=null,timer=null,heartbeatBusy=false;
-  const release=async(event,send=true)=>{if(!intent)return;const token=intent;intent=null;clearInterval(timer);button.classList.remove('held');if(send===false)return;try{await control({action:'stop',intent_id:token},true);}catch(e){notify(e.message);}};
+  let intent=null,timer=null;
+  const release=async(event,send=true)=>{if(!intent)return;const eventTiming=browserTiming(event?.type||'release');const token=intent;intent=null;clearInterval(timer);button.classList.remove('held');if(send===false)return;try{await control({action:'stop',intent_id:token,client_timing:{event:eventTiming}},true);}catch(e){notify(e.message);}};
   holds.add(release);
   button.addEventListener('pointerdown',async event=>{
-    if(event.button!==0||intent||button.disabled||!connection.connected)return;event.preventDefault();button.setPointerCapture(event.pointerId);
+    if(event.button!==0||intent||button.disabled||!connection.connected)return;const eventTiming=browserTiming('pointerdown');event.preventDefault();button.setPointerCapture(event.pointerId);
     const token=crypto.randomUUID();intent=token;button.classList.add('held');
+    let heartbeatBusy=false;
     const heartbeat=async()=>{
       if(intent!==token||heartbeatBusy)return;
       heartbeatBusy=true;
-      try{await control({action:'heartbeat',intent_id:token});}
-      catch(e){if(intent===token){await release();notify('点动已结束：'+e.message+'。请按界面指引处理后再操作。');refreshReadiness();}}
-      finally{heartbeatBusy=false;}
+      const abort=new AbortController(),requestTimeout=setTimeout(()=>abort.abort(),900);
+      try{await control({action:'heartbeat',intent_id:token},false,abort.signal);}
+      catch(e){
+        // A lost response is not a released button. The backend deadman owns the
+        // deadline; retry transport failures without queuing overlapping heartbeats.
+        const transient=e instanceof TypeError||e.name==='AbortError';
+        if(!transient&&intent===token){await release();notify('点动已结束：'+e.message+'。请松开点动按钮。');refreshReadiness();}
+      }
+      finally{clearTimeout(requestTimeout);heartbeatBusy=false;}
     };
     try{
-      await control({action,intent_id:token});
+      await control({action,intent_id:token,client_timing:{event:eventTiming}});
       if(intent===token){timer=setInterval(heartbeat,300);heartbeat();}
       else control({action:'stop',intent_id:token},true).catch(e=>notify(e.message));
     }catch(e){if(intent===token){await release();notify(e.message);refreshReadiness();}}
@@ -46,22 +54,19 @@ function bindHold(button,action){
   ['pointerup','pointercancel','lostpointercapture'].forEach(name=>button.addEventListener(name,release));
 }
 function releaseAll(send=true){return Promise.all([...holds].map(fn=>fn(null,send)));}
-click('servoEnable',async()=>{await control({action:'servo_enable'});notify('使能命令已应答，未启动运动；继续运动前点击“检查 / 恢复”。');});
-click('servoDisable',async()=>{await control({action:'servo_disable'});notify('停止及失能命令已应答；继续运动前点击“检查 / 恢复”。');});
+click('servoEnable',async()=>{await control({action:'servo_enable'});notify('使能命令已应答，未启动运动。');});
+click('servoDisable',async()=>{await control({action:'servo_disable'});notify('停止及失能命令已应答。');});
 window.addEventListener('blur',releaseAll);window.addEventListener('pagehide',releaseAll);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseAll();});
 document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog));
-click('arm',async()=>{if(connection.mode==='real'&&!await ask('检查 / 恢复前确认','即将检查驱动参数；检查本身不启动运动。请确认现场可随时停止设备，再继续。'))return;await api('/api/arm',{hardware_confirmed:true});notify('检查通过。按上方恢复指引继续。');});
+click('arm',async()=>{const r=await api('/api/reread',{});notify(r.cached?r.notice:r.failures?.length?r.failures.join('；'):'读取完成');});
 click('stop',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'全局停止已发送并确认静止。':'停止请求已处理，请核对实际反馈。');});
-click('estop',async()=>{releaseAll(false);settleConfirmation(false);pendingFrame=null;$('writeConfirm').hidden=true;await control({action:'estop'});notify('软件急停已锁定。排查原因后点“检查 / 恢复”；位置未可信时还需回零。');});
-$('estopResetBtn').addEventListener('click',async()=>{
-  const btn=$('estopResetBtn');btn.disabled=true;$('estopError').textContent='';
-  try{
-    // 复位同时再下发一次软件急停并清指令，确保松开急停开关后不会续走。
-    await control({action:'reset_estop'});
-    notify('急停锁存已解除；点击“检查 / 恢复”后可发起新动作。');
-  }catch(e){$('estopError').textContent='复位失败：'+e.message;}
-  finally{btn.disabled=false;refreshReadiness();}
+let softwareEstopLocked=false;
+click('estop',async()=>{
+  releaseAll(false);settleConfirmation(false);pendingFrame=null;$('writeConfirm').hidden=true;
+  const unlock=softwareEstopLocked;
+  await control({action:unlock?'reset_estop':'estop'});
+  notify(unlock?'软件急停已解锁，不自动恢复运动。':'软件急停已锁定。再次点击此按钮解锁。');
 });
 click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;await control({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
 function operatorMessage(result){
@@ -120,16 +125,16 @@ function render(value){
   $('eeprom').textContent=check?`P0C-13 ${check.value??'未知'}${check.status==='warning'?' · 待检查':''}`:'冻结基线不提供 P0C-13 检查';$('eeprom').dataset.status=check?.status||'unknown';$('eeprom').dataset.tip=check?.message||'基线仅模拟';
   $('mode').textContent=(live.control_mode==='real'?'真实设备':'寄存器模拟')+' · '+(baseline()?'冻结基线':'候选实现');$('online').textContent=live.online?'在线':'离线 / 过期';
   $('height').textContent=number(d.height_cm,'cm');$('rpm').textContent=number(d.speed_rpm,'rpm');$('speedApplied').textContent=number(d.command_speed_cm_s,'cm/s');
-  const states={DISARMED:'待检查',IDLE:'静止',MOVING:'运动中',HOMING:'回零中',STARTING:'准备启动',STOPPING:'停止确认中',FAULT:'故障锁定',MOTION_UNKNOWN:'运动状态未知',MANUAL:'手动接管',MANUAL_LOCKED:'手动通信异常'};
+  const states={DISARMED:'空闲',IDLE:'静止',MOVING:'运动中',HOMING:'回零中',STARTING:'准备启动',STOPPING:'停止确认中',FAULT:'异常记录',MOTION_UNKNOWN:'运动状态未知',MANUAL:'手动接管',MANUAL_LOCKED:'手动通信异常'};
   const stateLabel=d.motion_notice?d.motion_notice:d.stop_confirmation==='ack'&&d.state==='IDLE'?'停止指令已应答'+(d.observed_motion?' · 反馈仍有运动':''):d.untracked_motion?'外部/未跟踪运动':states[d.state]||d.state||d.motion||'未知';
   $('state').dataset.tip=d.motion_advice||(d.stop_confirmation==='ack'&&d.state==='IDLE'?'停止命令已应答；当前转速见状态栏。':d.untracked_motion?'反馈显示设备在运动，当前无控制台运动任务。':'');
-  $('state').textContent=`${stateLabel} · ${d.position_trusted?'位置可信':d.position_reference?.pending_verification?'参考保留·待核验':'位置未可信'} · ${d.armed?'已检查':'待检查'}`;
+  $('state').textContent=`${stateLabel} · ${d.position_trusted?'位置可信':d.position_reference?.pending_verification?'参考保留·待核验':'位置未可信'}`;
   const homes={not_homed:'未回零',complete:'回零完成',cancelled:'回零已取消',failed:'回零失败',running:'回零中',starting:'回零准备中',homing:'回零中'};$('homeStatus').textContent=baseline()?'基线无回零':({preparing:'准备参数与使能给定',seeking_lower:'寻找下限位',leaving_lower:'脱离下限位',settling:'核对回零完成与静止'})[d.home_phase]||homes[d.home_status]||d.home_status||'未回零';
   $('sensors').dataset.tip='P0B-02按16位有符号原码显示；百分比倍率待核实，原始十六进制见寄存器表。';
   $('sensors').textContent=`上限 ${d.upper_limit===undefined?'未知':d.upper_limit?'触发':'正常'} / 下限 ${d.lower_limit===undefined?'未知':d.lower_limit?'触发':'正常'} · 负载原码 ${d.load_signed??'—'} · ${ageSeconds(d.observed_age_s)}前`;
   $('limitsInfo').textContent=`软件范围 ${number(d.soft_lower_cm??config.soft_lower_cm)}–${number(d.soft_upper_cm??config.soft_upper_cm)} cm`;
   $('fault').textContent=(d.faults||[]).join('；');
-  $('home').disabled=baseline()||!live.online||!d.armed||!!d.pending_stop||['MOVING','HOMING','STARTING'].includes(d.state);
+  $('home').disabled=baseline()||!!d.software_estop_locked||!!d.estop_active||!live.online||!!d.pending_stop||['MOVING','HOMING','STARTING'].includes(d.state);
   $('independentSpeeds').hidden=baseline();$('legacySpeedSettings').hidden=!baseline();if(!baseline())renderSpeeds(d);renderAlarm(d);
   // Keep a newly edited PP target independent of asynchronous status updates.
   if(baseline()&&!draggingTarget&&d.target_cm!=null)$('target').value=Number(d.target_cm).toFixed(3);
@@ -140,18 +145,21 @@ function render(value){
   applyConnectionState();
 }
 function renderEstop(d){
-  const active=!!d.estop_active,latched=!!d.estop_latched;
+  const active=!!d.estop_active;
+  softwareEstopLocked=!!d.software_estop_locked;
+  $('estop').textContent=softwareEstopLocked?'解锁软件急停':'软件急停';
+  $('estop').ariaPressed=String(softwareEstopLocked);
   const cleanup=d.estop_cleanup||{},recovery=d.estop_recovery||{};
-  $('estopTitle').textContent=!connection.connected?'硬件急停：未连接':active?'硬件急停：已按下':latched?'硬件急停：开关已解除，锁存待解除':'硬件急停：未触发';
+  $('estopTitle').textContent=!connection.connected?'硬件急停：未连接':active?'硬件急停：已按下':'硬件急停：未触发';
   const parts=[];
   if(cleanup.pending)parts.push('运动指令清理待完成');
   if(recovery.state==='pending')parts.push('正在恢复并复位报警');
   if(recovery.state==='complete')parts.push(recovery.alarm_after===0?'故障复位后报警为0':typeof recovery.alarm_after==='number'?'复位后读到报警 0x'+recovery.alarm_after.toString(16).toUpperCase():'故障复位结果待读取');
   if(active)parts.push('先解除急停开关');
-  else if(latched&&!cleanup.pending&&recovery.state!=='pending')parts.push('解除急停锁存后，检查 / 恢复');
+  if(softwareEstopLocked)parts.push('软件急停已锁定，点击右上角按钮解锁');
   $('estopHint').textContent=parts.join('；');
   $('estopError').textContent=[cleanup.error,recovery.error].filter(Boolean).join('；');
-  $('estopResetBtn').disabled=!connection.connected||active||!latched;
+
 }
 function renderForceInputs(value){
   const v=value||{},fresh=connection.connected&&v.fresh,req=v.requested||{};
@@ -169,7 +177,7 @@ function renderReadiness(value){
   readiness=value;
   $('manualState').textContent=value.manual?'手动接管 · 直接收发':'普通控制';$('endManual').disabled=!value.manual;$('guideSummary').textContent=value.summary||'检查操作条件';$('guideSteps').textContent=(value.steps||[]).join(' → ');$('conditions').replaceChildren();
   for(const check of value.checks||[]){const chip=document.createElement('span');chip.className='condition'+(check.ok?' ok':'');chip.textContent=(check.ok?'✓ ':'○ ')+check.label;chip.dataset.tip=check.detail||'';$('conditions').appendChild(chip);}
-  $('guideActions').replaceChildren();for(const action of value.actions||[]){const button=document.createElement('button');button.textContent=action.label;button.disabled=action.enabled===false;button.dataset.tip=action.reason||'';button.addEventListener('click',()=>{const map={reset_fault:'resetFault',readParameters:'refreshRegisters',connect:'connectDevice',connect_device:'connectDevice',disconnect:'disconnectDevice'};if(action.id==='exit_manual'){api('/api/manual/exit',{}).then(()=>{notify('手动接管已结束。下一步：检查 / 恢复即可基础点动；定位另需回零。');return refreshReadiness();}).catch(e=>notify(e.message));}else $(map[action.id]||action.id)?.click();});$('guideActions').appendChild(button);}
+  $('guideActions').replaceChildren();for(const action of value.actions||[]){const button=document.createElement('button');button.textContent=action.label;button.disabled=action.enabled===false;button.dataset.tip=action.reason||'';button.addEventListener('click',()=>{const map={reset_fault:'resetFault',readParameters:'refreshRegisters',connect:'connectDevice',connect_device:'connectDevice',disconnect:'disconnectDevice'};if(action.id==='exit_manual'){api('/api/manual/exit',{}).then(()=>{notify('手动接管已结束。可继续基础点动；定位需要已建立的位置参考。');return refreshReadiness();}).catch(e=>notify(e.message));}else $(map[action.id]||action.id)?.click();});$('guideActions').appendChild(button);}
   applyConnectionState();
   if(value.last_rejection?.message){const when=value.last_rejection.at||0;if(when>renderReadiness.rejectionAt){renderReadiness.rejectionAt=when;notify('操作被拒绝：'+value.last_rejection.message);}}else if(lastNotice.startsWith('操作被拒绝：')||lastNotice.includes('启动已被停止或新控制意图取消'))notify('');
 }
@@ -209,7 +217,7 @@ $('mechanicalCm').addEventListener('input',()=>editingMechanical=true);
 click('saveMechanical',async()=>{
   const value=inputNumber('mechanicalCm');if(value<=0)throw new Error('控制台机械比例必须大于0');
   const saved=await api('/api/config',{cm_per_rev:value});editingMechanical=false;showConfig(saved);renderConversion(await api('/api/conversion'));
-  notify('控制台比例已保存，仍待实机核实；驱动器电子齿轮和PP/PV期望cm/s未修改。下一步：检查 / 恢复即可基础点动；定位另需回零。');
+  notify('控制台比例已保存，仍待实机核实；驱动器电子齿轮和PP/PV期望cm/s未修改。可继续基础点动；定位需要已建立的位置参考。');
 });
 $('registerFilter').addEventListener('input',filterRegisters);
 click('refreshRegisters',async()=>{notify('正在读取寄存器…');const result=await api('/api/registers/refresh',{});renderRegisters(result);const failures=(result.errors||[]).map(e=>`${e.address_hex}: ${e.error}`).join('；');notify(`${result.notice||`已读回 ${result.refreshed_count??0} / ${result.requested_count??0} 项`}${failures?'；'+failures:''}`);});
@@ -249,7 +257,7 @@ function updateManualPreview(){
 $('manualFrame').addEventListener('input',updateManualPreview);
 $('autoCrc').addEventListener('change',updateManualPreview);
 async function sendManual(frame,confirmWrite){try{const result=await api('/api/manual/transaction',{frame,confirm_write:confirmWrite});$('manualResult').textContent=`TX  ${result.tx}\nRX  ${result.rx}\n${result.notice||''}`;notify(result.write?'手动写入已应答；实际效果请观察反馈。':'手动读取完成。');await refreshRegistersCache();}catch(e){$('manualResult').textContent='未确认成功：'+e.message;throw e;}finally{await refreshReadiness();}}
-click('endManual',async()=>{await api('/api/manual/exit',{});notify('手动接管已结束。下一步：检查 / 恢复即可基础点动；定位另需回零。');});
+click('endManual',async()=>{await api('/api/manual/exit',{});notify('手动接管已结束。可继续基础点动；定位需要已建立的位置参考。');});
 click('sendFrame',async()=>{const frame=inspectFrame();$('manualPreview').textContent='TX（含CRC）：'+frame.frame;if(frame.write){pendingFrame=frame.frame;$('writeConfirm').hidden=false;$('manualResult').textContent='等待确认，尚未发送。';}else await sendManual(frame.frame,false);});
 click('confirmFrame',async()=>{if(!pendingFrame)throw new Error('报文已改变，请重新检查');const frame=pendingFrame;pendingFrame=null;$('writeConfirm').hidden=true;await sendManual(frame,true);});
 click('cancelFrame',()=>{pendingFrame=null;$('writeConfirm').hidden=true;$('manualResult').textContent='已取消，未发送。';});
@@ -320,10 +328,10 @@ function applyConnectionState(){
   for(const id of ['arm','goto','min','max','savePpSpeed','savePvSpeed','saveLegacySpeed','legacyZero'])$(id).disabled=disabled;
   $('refreshRegisters').disabled=!active||transition;
   for(const id of ['sendFrame','confirmFrame'])$(id).disabled=!active||transition;
-  document.querySelectorAll('[data-jog]').forEach(b=>b.disabled=disabled||!!live.details?.pending_stop);
+  document.querySelectorAll('[data-jog]').forEach(b=>b.disabled=disabled||!!live.details?.software_estop_locked||!!live.details?.estop_active||!!live.details?.pending_stop);
   if(!baseline()){
     const d=live.details||{};
-    const positioningDisabled=disabled||!live.online||!d.armed||!d.position_trusted||!!d.pending_stop||!!readiness?.manual||['HOMING','STARTING','STOPPING'].includes(d.state);
+    const positioningDisabled=disabled||!!d.software_estop_locked||!!d.estop_active||!live.online||!d.position_trusted||!!d.pending_stop||!!readiness?.manual||['HOMING','STARTING','STOPPING'].includes(d.state);
     for(const id of ['goto','min','max'])$(id).disabled=positioningDisabled;
   }
   // Stops stay available while a disconnect request is waiting for hardware confirmation.
@@ -335,7 +343,7 @@ function applyConnectionState(){
     renderForceInputs(null);
     $('mode').textContent=(connection.mode==='real'?'真实设备':'模拟')+' · 未连接';
     for(const id of ['height','rpm','speedApplied'])$(id).textContent='—';
-    $('online').textContent='未连接';$('state').textContent='未连接 · 待检查';$('homeStatus').textContent='连接后核对位置参考';
+    $('online').textContent='未连接';$('state').textContent='未连接';$('homeStatus').textContent='连接后核对位置参考';
     $('sensors').dataset.tip='P0B-02按16位有符号原码显示；百分比倍率待核实，原始十六进制见寄存器表。';
   $('sensors').textContent='无实时反馈';$('eeprom').textContent='P0C-13 未读取';$('eeprom').dataset.status='unknown';$('eeprom').dataset.tip='连接后读取当前值。断开期间不显示旧值为实时值。';
     $('conversionStatus').textContent='未连接 · 换算未确认';$('conversionStatus').dataset.status='unknown';
@@ -376,7 +384,7 @@ click('connectDevice',async()=>{
   if(!desired.host||!desired.port)throw new Error('请打开“调试参数”保存连接地址和端口。');
   if(desired.mode==='real'&&!await ask('连接真实设备',`将连接 ${desired.host}:${desired.port}，从站 ${desired.slave_id}。请确认这是要测试的驱动器；连接后先只读检查，不自动启动运动。`))return;
   connectionBusy=true;applyConnectionState();
-  try{const value=await api('/api/connection/connect',{...desired,confirm_real:desired.mode==='real'});if(value.current)renderConnection(value);else await refreshConnection();showConfig(await api('/api/config'));pendingFrame=null;$('writeConfirm').hidden=true;notify('连接已建立。先点击“检查 / 恢复”，再按提示回零。');}
+  try{const value=await api('/api/connection/connect',{...desired,confirm_real:desired.mode==='real'});if(value.current)renderConnection(value);else await refreshConnection();showConfig(await api('/api/config'));pendingFrame=null;$('writeConfirm').hidden=true;notify('连接已建立并读取参数；点动可直接操作，定位需先建立回零参考。');}
   finally{connectionBusy=false;await refreshConnection();}
 });
 click('disconnectDevice',async()=>{

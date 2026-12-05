@@ -179,7 +179,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.driver.home_enable_owned=True
         sample=await self.driver.sample()
         sample['speed_rpm']=20
-        with patch.object(self.driver,'sample',return_value=sample):
+        with patch.object(self.driver,'read_stop_feedback',return_value=sample):
             with self.assertRaises(LabError):
                 await self.driver.release_home_enable()
         self.assertFalse(any(a in (0x0D11,0x0D12) for a,v in self.writes()))
@@ -252,7 +252,12 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(self.driver.wire,'write_register',side_effect=write),patch.object(self.driver,'_read_words',side_effect=read):
                         with self.assertRaises((LabError,TimeoutError)):
                             await self.driver.release_home_enable()
-                    self.assertEqual(self.writes(),sequence[:sequence.index(target)+1])
+                    expected=sequence[:sequence.index(target)+1]
+                    if target in ((0x0D11,1),(0x0D12,507)):
+                        expected += [(0x0D12,511),(0x0D11,0)]
+                    elif target==(0x0D12,511):
+                        expected += [(0x0D12,511)]
+                    self.assertEqual(self.writes(),expected)
                     self.assertTrue(self.driver.home_enable_owned)
 
 
@@ -304,14 +309,14 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.ctrl.pending_stop)
             self.assertTrue(self.driver.home_enable_owned)
             self.assertIsNone(self.ctrl._stop_sent_epoch)
-            self.assertNotIn((0x0D11,0),self.writes())
-            if stuck_given==507:self.assertNotIn((0x0D12,511),self.writes())
+            self.assertIn((0x0D11,0),self.writes())
+            self.assertIn((0x0D12,511),self.writes())
             self.trace.clear()
             await self.ctrl._confirm_stop()
             self.assertEqual(self.writes()[0],(0x0D08,256))
             self.assertFalse(self.ctrl.pending_stop)
 
-    async def test_di3_read_hang_is_bounded_and_does_not_advance(self):
+    async def test_di3_read_hang_is_bounded_and_withdraws_force_di(self):
         self.config.stop_timeout_s=.03
         self.driver.home_enable_owned=True
         original=self.driver._read_words
@@ -322,7 +327,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.driver,'_read_words',side_effect=hang):
             with self.assertRaisesRegex(LabError,'读取DI3超时'):
                 await asyncio.wait_for(self.driver.release_home_enable(),.5)
-        self.assertNotIn((0x0D12,511),self.writes())
+        self.assertIn((0x0D12,511),self.writes())
         self.assertTrue(self.driver.home_enable_owned)
 
     async def test_cancellation_during_di3_wait_never_advances(self):
@@ -365,7 +370,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['given'] for r in events],[507,511])
         self.assertTrue(all(not r['completion_confirmed'] for r in events))
 
-    async def test_motion_during_hold_aborts_before_next_given(self):
+    async def test_motion_during_hold_withdraws_force_di(self):
         self.config.home_enable_hold_s=.03
         self.driver.home_enable_owned=True
         original=self.driver._read_words
@@ -376,7 +381,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.driver,'_read_words',side_effect=moving):
             with self.assertRaisesRegex(LabError,'保持期间检测到运动'):
                 await self.driver.release_home_enable()
-        self.assertNotIn((0x0D12,511),self.writes())
+        self.assertIn((0x0D12,511),self.writes())
 
 
     async def test_601_seen_in_cleanup_feedback_defers_without_writes(self):
@@ -400,7 +405,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(a in (0x0D11,0x0D12) for a,v in self.writes()))
 
 
-    async def test_601_appearing_during_automatic_hold_defers_next_write(self):
+    async def test_601_during_hold_withdraws_force_di_without_fault_reset(self):
         self.config.home_enable_hold_s=.1
         self.driver.home_enable_owned=True
         original=self.driver._read_words
@@ -410,6 +415,8 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
             return await original(address,count)
         with patch.object(self.driver,'_read_words',side_effect=alarm_during_hold):
             self.assertIs(await self.driver.release_home_enable(),False)
-        self.assertNotIn((0x0D12,511),self.writes())
-        self.assertNotIn((0x0D11,0),self.writes())
+        self.assertIn((0x0D12,511),self.writes())
+        self.assertIn((0x0D11,0),self.writes())
         self.assertEqual(self.sim.regs[0x0B22],0xE601)
+
+        self.assertNotIn((0x0D01,1),self.writes())

@@ -94,6 +94,7 @@ class PositionControlTests(unittest.IsolatedAsyncioTestCase):
         self.c.mode='pp';self.c.state='MOVING';self.c.target_cm=3
         self.c.position_target_cm=3;self.c.position_connection=self.sim.epoch
         self.sim.regs[0x0307]=1
+        await self.c.driver.read_input_config(refresh=True)
         data=await self.c.observe();data['status_word']|=1
         for _ in range(4):await self.c._monitor_motion(data)
         self.assertFalse(self.c.pending_stop)
@@ -105,6 +106,7 @@ class PositionControlTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.c._tasks,return_exceptions=True)
         self.sim.inject('physical_cm',1)
         self.sim.regs[0x0307]=1
+        await self.c.driver.read_input_config(refresh=True)
         data=await self.c.observe()
         self.c.mode='pp';self.c.state='MOVING';self.c.target_cm=self.c.snapshot()['details']['height_cm']
         self.c.position_target_cm=self.c.target_cm;self.c.position_connection=self.sim.epoch
@@ -192,7 +194,12 @@ class PositionControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pp_monitor_ignores_unrelated_home_parameter_changes(self):
         from lab.registers import MONITOR_GROUPS
-        # Match production serialization: the background scan shares monitor_index.
+        # Exercise the explicit scan deterministically. The fast DI task may
+        # otherwise hold the transport, legitimately causing this idle scan to skip.
+        for task in self.c._tasks:
+            task.cancel()
+        await asyncio.gather(*self.c._tasks,return_exceptions=True)
+        self.c._tasks=[]
         async with self.c._sequence:
             self.sim.regs[0x1023]=19
             self.c.driver.monitor_index=next(i for i,g in enumerate(MONITOR_GROUPS) if g[0]==0x1023)

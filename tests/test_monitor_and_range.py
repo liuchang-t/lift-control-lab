@@ -26,13 +26,15 @@ class MonitorAndRangeTests(unittest.IsolatedAsyncioTestCase):
     def rows(self):
         return {r['address']:r for r in self.s.register_snapshot()['registers']}
 
-    async def test_jog_readback_survives_write_ack_and_updates_on_next_sample(self):
+    async def test_jog_readback_preserved_until_explicit_read_not_display_sample(self):
         await self.c.driver.wire.write_register(0x0D0B,1)
-        await self.c.observe()
+        await self.c.driver.wire.read_registers(0x0D0B,1)
         await self.c.driver.wire.write_register(0x0D0B,65)
         row=self.rows()[0x0D0B]
         self.assertEqual((row['value'],row['source'],row['last_write_value']),(1,'read',65))
         await self.c.observe()
+        self.assertEqual(self.rows()[0x0D0B]['value'],1)
+        await self.s.refresh_registers()
         self.assertEqual(self.rows()[0x0D0B]['value'],65)
 
     async def test_fixed_rows_hidden_and_age_does_not_expire_motion_monitor(self):

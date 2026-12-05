@@ -52,7 +52,7 @@ class ReferenceEvidenceTests(unittest.TestCase):
         rows={row[0]:row for row in CATALOG}
         for address in (0x030C,0x030D):
             self.assertEqual(rows[address][4],'RW')
-            self.assertEqual(polling_policy(address)['polling_kind'],'fast')
+            self.assertEqual(polling_policy(address)['polling_kind'],'on_demand')
 
     def test_coordinate_writes_and_home_start_invalidate_at_send(self):
         for address,values in ((0x0D08,[128]),(0x0D14,[1]),(0x0D14,[2]),(0x0D13,[0,1]),

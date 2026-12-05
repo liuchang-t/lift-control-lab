@@ -92,24 +92,25 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctrl.home_status,'complete')
         self.assertEqual(self.ctrl.zero,self.cfg.home_reference_pulse)
 
-    async def test_stale_home_complete_cannot_establish_new_reference(self):
+    async def test_stale_home_complete_only_reports_missing_evidence(self):
         self.sim.inject('home_stale_complete',True)
-        try:
-            await self.ctrl.command({'action':'home','confirm_homing':True})
-        except LabError:
-            pass
-        await until(lambda:not self.ctrl.armed)
+        await self.ctrl.command({'action':'home','confirm_homing':True})
+        await until(lambda:bool(self.ctrl.home_notice))
         self.assertFalse(self.ctrl.trusted)
-        await until(lambda:not self.ctrl.pending_stop)
-        self.assertIsNone(self.sim.motion)
+        self.assertFalse(self.ctrl.pending_stop)
+        self.assertTrue(self.ctrl.armed)
+        self.assertEqual(self.ctrl.state,'HOMING')
 
-    async def test_home_timeout_stops_and_leaves_reference_unknown(self):
+    async def test_home_timeout_only_reports_and_does_not_stop(self):
         self.sim.inject('home_never_complete',True)
         await self.ctrl.command({'action':'home','confirm_homing':True})
-        await until(lambda:not self.ctrl.armed)
-        await until(lambda:not self.ctrl.pending_stop)
+        self.svc.trace.clear()
+        await until(lambda:'观察时间' in self.ctrl.home_notice)
         self.assertFalse(self.ctrl.trusted)
-        self.assertIsNone(self.sim.motion)
+        self.assertFalse(self.ctrl.pending_stop)
+        self.assertTrue(self.ctrl.armed)
+        self.assertEqual(self.writes(),[])
+        self.assertEqual(self.ctrl.state,'HOMING')
 
     async def test_stop_cancels_homing_and_late_completion_is_not_trusted(self):
         self.sim.inject('home_never_complete',True)
@@ -245,12 +246,15 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await until(lambda:not self.ctrl.pending_stop)
         self.assertIsNone(self.sim.motion)
 
-    async def test_eeprom_setting_change_during_motion_requests_stop(self):
+    async def test_jog_eeprom_warning_preserves_manual_stop(self):
         await self.home()
         await self.retract()
         await self.ctrl.command({'action':'up','intent_id':'eeprom-changed'})
         self.sim.regs[0x0C0D]=1
-        await until(lambda:not self.ctrl.armed)
+        await self.ctrl.observe()
+        await self.ctrl.command({'action':'heartbeat','intent_id':'eeprom-changed'})
+        self.assertEqual(self.ctrl.mode,'pv')
+        await self.ctrl.command({'action':'stop','intent_id':'eeprom-changed'})
         await until(lambda:not self.ctrl.pending_stop)
         self.assertIsNone(self.sim.motion)
         self.assertEqual(self.sim.regs[0x0C0D],1)
@@ -315,18 +319,31 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ctrl.armed)
         self.assertTrue(self.ctrl.operator_result['write_ack'])
 
-    async def test_local_home_timeout_recovers_without_inventing_driver_601(self):
-        self.sim.inject('home_never_complete',True)
-        await self.ctrl.command({'action':'home','confirm_homing':True})
-        await until(lambda:bool(self.ctrl.fault))
-        await until(lambda:not self.ctrl.pending_stop)
-        self.assertEqual(self.sim.regs[0x0B22],0)
-        self.assertFalse(self.ctrl.trusted)
-        self.assertNotIn((0x0D01,1),self.writes())
-        self.sim.inject('home_never_complete',False)
-        await self.ctrl.arm()
-        await self.home()
-
+    async def test_home_no_motion_is_notice_and_clears_when_motion_returns(self):
+        for task in self.ctrl._tasks:
+            task.cancel()
+        await asyncio.gather(*self.ctrl._tasks,return_exceptions=True)
+        self.ctrl.mode='home';self.ctrl.state='HOMING'
+        self.ctrl.started=time.monotonic()-10
+        self.ctrl.last_motion=time.monotonic()-10
+        self.ctrl.home_seen_incomplete=True
+        self.ctrl.driver.parameters.update(home_speed=1,home_acceleration=1)
+        self.cfg.home_timeout_s=100
+        self.cfg.stall_s=.1
+        data=await self.ctrl.driver.sample()
+        data.update(home_attained=False,speed_rpm=0,di3_logic=1,di3_function=1,di_monitor=63)
+        self.ctrl.progress_raw=data['position_feedback']
+        self.svc.trace.clear()
+        await self.ctrl._monitor_home(data)
+        self.assertIn('未检测到运动',self.ctrl.snapshot()['details']['motion_notice'])
+        self.assertFalse(self.ctrl.pending_stop)
+        self.assertFalse(self.ctrl.fault)
+        self.assertEqual(self.writes(),[])
+        data['speed_rpm']=20
+        await self.ctrl._monitor_home(data)
+        self.assertEqual(self.ctrl.home_notice,'')
+        self.assertFalse(self.ctrl.pending_stop)
+        self.ctrl.mode=None
 
     async def test_reset_retires_home_without_implicit_cleanup(self):
         self.ctrl.driver.home_enable_owned=True
@@ -370,6 +387,32 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes(),[(0x0D01,1)])
         self.assertTrue(self.ctrl.operator_result['cleared'])
 
+
+
+    async def test_incomplete_home_evidence_only_reports_without_cleanup(self):
+        for task in self.ctrl._tasks:
+            task.cancel()
+        await asyncio.gather(*self.ctrl._tasks,return_exceptions=True)
+        data=await self.ctrl.driver.sample()
+        data.update(home_attained=True,speed_rpm=0,di3_logic=1,di3_function=1,
+                    di_monitor=63,lower_limit=False,upper_limit=False)
+        self.ctrl.mode='home';self.ctrl.state='HOMING'
+        self.ctrl.started=time.monotonic()
+        self.ctrl.home_seen_incomplete=True
+        self.ctrl.home_seen_lower=False
+        self.ctrl.home_seen_release=False
+        self.svc.trace.clear()
+        await self.ctrl._monitor_home(data)
+        self.assertIn('负限位触发和释放',self.ctrl.home_notice)
+        self.ctrl.home_seen_lower=self.ctrl.home_seen_release=True
+        data['position_feedback']=self.cfg.home_reference_pulse+self.cfg.pulse(1)
+        await self.ctrl._monitor_home(data)
+        self.assertIn('原点偏移不符',self.ctrl.home_notice)
+        self.assertFalse(self.ctrl.pending_stop)
+        self.assertFalse(self.ctrl.trusted)
+        self.assertFalse(self.ctrl.fault)
+        self.assertEqual(self.writes(),[])
+        self.ctrl.mode=None
 
 if __name__=='__main__':
     unittest.main()

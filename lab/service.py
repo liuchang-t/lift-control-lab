@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import math
+import uuid
 import re
 import time
 from dataclasses import asdict
@@ -13,7 +15,7 @@ EXPLICIT_CONTROL_ACTIONS = DIRECT_ACTIONS | {'servo_enable', 'servo_disable'}
 from .driver import Driver
 from .legacy import Legacy
 from .model import Config, LabError, atomic_json_write, ROOT
-from .transport import Simulator, TcpTransport, Trace
+from .transport import Simulator, TcpTransport, Trace, request_trace_context
 from .manual_bus import parse_frame, validate_response
 from .registers import CATALOG, REFRESH_GROUPS, REFERENCE_ADDRESSES
 from .readiness import build_readiness
@@ -43,7 +45,8 @@ class Service:
 
     async def start(self):
         if self.config.implementation=='candidate':
-            await self.controller.driver.read_unit_parameters()
+            await self.controller.observe()
+            await self.controller.reread()
         await self.controller.start()
         self.connected=True
         self.connection_state="connected"
@@ -198,6 +201,8 @@ class Service:
             transport=(Simulator if candidate.mode=='sim' else TcpTransport)(candidate,self.trace)
             controller=(Legacy(candidate,transport,self.trace) if candidate.implementation=='baseline'
                         else Controller(candidate,Driver(candidate,transport),self.trace))
+            if candidate.implementation=='candidate':
+                controller.emergency=bool(getattr(old,'emergency',False))
             if retained:
                 controller.reference=retained['reference']
                 controller.reference.require_verification('重新连接同一驱动器，等待坐标核验')
@@ -216,7 +221,7 @@ class Service:
                 # drive, even when a previously saved profile was armed.
                 if candidate.implementation=='candidate':
                     await controller.observe()
-                    await controller.driver.read_unit_parameters()
+                    await controller.reread()
                 await controller.start()
             except Exception as exc:
                 if candidate.implementation=='candidate':
@@ -270,7 +275,51 @@ class Service:
         if self.config.bridge_token and not hmac.compare_digest(provided,self.config.bridge_token):
             raise LabError('Bridge token 不正确',401)
 
-    async def request(self,method,path,body=None,headers=None):
+    async def request(self,method,path,body=None,headers=None,received_timing=None):
+        """Keep browser and server clocks separate; correlate all command trace rows."""
+        body=body or {}
+        is_control=method=='POST' and (path=='/api/control' or path.endswith('/lift/control'))
+        if not is_control:
+            return await self._request(method,path,body,headers)
+        request_id=body.get('request_id')
+        if not isinstance(request_id,str) or not request_id or len(request_id)>128:
+            request_id=uuid.uuid4().hex
+        intent=body.get('intent_id')
+        context=dict(request_id=request_id,action=str(body.get('action',''))[:80])
+        if isinstance(intent,str):
+            context['intent_id']=intent[:128]
+        token=request_trace_context.set(context)
+        try:
+            scheduled=dict(epoch_s=time.time(),monotonic_s=time.monotonic())
+            browser={}
+            raw=body.get('client_timing')
+            if isinstance(raw,dict):
+                for stage in ('event','sent'):
+                    value=raw.get(stage)
+                    if not isinstance(value,dict):
+                        continue
+                    item={}
+                    for key in ('epoch_ms','performance_ms','time_origin_ms'):
+                        number=value.get(key)
+                        if not isinstance(number,(int,float)) or isinstance(number,bool):
+                            continue
+                        try:
+                            number=float(number)
+                        except (OverflowError,ValueError):
+                            continue
+                        if math.isfinite(number):
+                            item[key]=number
+                    if isinstance(value.get('event'),str):
+                        item['event']=value['event'][:80]
+                    browser[stage]=item
+            self.trace.add('control_request',browser=browser,
+                           server_received=received_timing,server_scheduled=scheduled,
+                           clocks='browser: epoch_ms/performance_ms; server: epoch_s/monotonic_s')
+            return await self._request(method,path,body,headers)
+        finally:
+            request_trace_context.reset(token)
+
+    async def _request(self,method,path,body=None,headers=None):
         body=body or {}
         headers={k.lower():v for k,v in (headers or {}).items()}
         bridge=path.startswith('/api/bridge/v1/')
@@ -346,16 +395,13 @@ class Service:
                 return await self.exit_manual()
             if path=='/api/registers/refresh':
                 return await self.refresh_registers()
-            if path=='/api/arm':
+            if path in ('/api/arm','/api/reread'):
                 ctrl=self.controller
                 try:
-                    if self.manual_active:
-                        self._require_owner(client)
-                        await self.exit_manual()
                     self._require_connected()
                     if ctrl is not self.controller:
-                        raise LabError('连接已变化，请重新允许控制')
-                    result=await ctrl.arm(body.get('hardware_confirmed') is True)
+                        raise LabError('连接已变化，请重新读取')
+                    result=await ctrl.arm()
                     self.last_rejection=None
                     return result
                 except Exception as exc:
@@ -399,6 +445,7 @@ class Service:
                         raise LabError(self.last_rejection['message'])
                     self._lock_manual('停止操作已取消手动写；结束手动后才能重新接管',request_stop=False)
                 try:
+                    self.trace.add('control_dispatch',server_epoch_s=time.time(),server_monotonic_s=time.monotonic())
                     result=await self.controller.command(body)
                 except Exception as exc:
                     self.last_rejection=dict(message=str(exc),action=action,at=time.time())
@@ -455,7 +502,7 @@ class Service:
         if ctrl is not self.controller or ctrl.epoch!=expected_epoch:
             raise LabError('停止或连接变化已取消结束手动流程，请重新检查')
         ctrl.armed=False
-        ctrl.fault='手动控制已结束；请检查 / 恢复'
+        ctrl.fault=''
         ctrl.state='DISARMED'
         self._clear_manual()
         return self.manual_status()

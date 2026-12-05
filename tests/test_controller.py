@@ -45,8 +45,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_jog_heartbeat_stop_and_physical_height(self):
         async def hold():
-            # Like the page's pointer hold, renew during preparation as well
-            # as motion; preparation now includes complete parameter checks.
+            # Renew the accepted hold while the simulated page remains pressed.
             while True:
                 if self.ctrl.intent=='a' and self.ctrl.mode=='pv' and self.ctrl.armed and not self.ctrl.pending_stop:
                     await self.ctrl.command(dict(action='heartbeat',intent_id='a'))
@@ -131,7 +130,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LabError):
             await moving
         self.assertIsNone(self.sim.motion)
-        self.assertFalse(self.ctrl.armed)
+        self.assertTrue(self.ctrl.emergency)
 
     async def test_arbitrary_zero_setting_is_not_a_homing_substitute(self):
         before=self.ctrl.zero
@@ -198,15 +197,22 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctrl.snapshot()['details']['motion_notice'],'')
         await self.jog('next-without-recheck')
 
-    async def test_live_lower_limit_rejects_down(self):
+    async def test_live_lower_limit_delegates_down_command_to_driver(self):
         self.sim.physical=0
-        with self.assertRaises(LabError):
-            await self.ctrl.command(dict(action='down',intent_id='lower'))
+        await self.ctrl.command(dict(action='down',intent_id='lower'))
+        sample=await self.ctrl.observe()
+        self.assertTrue(sample['lower_limit'])
+        self.assertEqual(sample['speed_rpm'],0)
+        self.assertEqual(self.sim.physical,0)
+        self.assertFalse(self.ctrl.pending_stop)
+        self.assertEqual(self.ctrl.intent,'lower')
+        await self.ctrl.command(dict(action='stop',intent_id='lower'))
+        self.assertIsNone(self.sim.motion)
 
     async def test_arm_during_motion_cannot_disable_watchdog(self):
         await self.jog()
-        with self.assertRaises(LabError):
-            await self.ctrl.arm()
+        result=await self.ctrl.reread()
+        self.assertTrue(result['cached'])
         self.assertEqual(self.ctrl.state,'MOVING')
         await until(lambda:self.sim.motion is None)
 
@@ -256,12 +262,10 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preflight_refuses_eeprom_and_wrong_di(self):
         self.sim.regs[0x0C0D]=1
-        with self.assertRaises(LabError):
-            await self.ctrl.arm()
+        self.assertTrue((await self.ctrl.reread())['failures'])
         self.sim.regs[0x0C0D]=0
         self.sim.regs[0x0308]=0
-        with self.assertRaises(LabError):
-            await self.ctrl.arm()
+        self.assertTrue((await self.ctrl.reread())['failures'])
 
     async def test_any_local_client_can_explicitly_estop_shared_control(self):
         await self.service.acquire('a','local','A')

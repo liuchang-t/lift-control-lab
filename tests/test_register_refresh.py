@@ -36,7 +36,7 @@ class RegisterRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(addresses,sorted(addresses))
         self.assertTrue(self.row(result,0x0307)['visible'])
         self.assertTrue(self.row(result,0x0306)['visible'])
-        self.assertEqual(self.row(result,0x0307)['polling_kind'],'fast')
+        self.assertEqual(self.row(result,0x0307)['polling_kind'],'on_demand')
         self.assertFalse(self.row(result,0x0308)['visible'])
         self.assertFalse(result['cached'])
         self.assertEqual(result['refreshed_count'],len(CATALOG))

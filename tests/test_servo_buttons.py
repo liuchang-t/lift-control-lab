@@ -200,7 +200,7 @@ class ServoButtonTests(unittest.IsolatedAsyncioTestCase):
         self.ctrl.mode='pp'
         self.ctrl.driver.bus_enable_owned=True
         self.ctrl._stop_intent()
-        async def old_cleanup(checkpoint):
+        async def old_cleanup(checkpoint, stationary_samples=None):
             entered.set()
             await resume.wait()
             checkpoint()

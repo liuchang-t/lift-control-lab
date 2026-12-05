@@ -10,17 +10,39 @@ class FreshnessTests(unittest.TestCase):
         with patch('lab.registers.time.monotonic',return_value=100):
             return next(r for r in monitor.snapshot(epoch,stale_after=1,active_mode=mode)['registers'] if r['address']==address)
 
-    def test_low_frequency_uses_full_scan_budget(self):
-        self.assertFalse(self.row(0x101B,6)['stale'])
-        self.assertFalse(self.row(0x101B,12)['stale'])
-        self.assertTrue(self.row(0x101B,12.01)['stale'])
+    def test_paused_display_parameters_have_no_periodic_expiry(self):
+        for address in (0x1003,0x100E,0x1017,0x1019,0x101B,0x101D,0x101F,
+                        0x1023,0x1024,0x1026,0x1028,0x102A,0x4604):
+            row=self.row(address,1000)
+            self.assertFalse(row['stale'])
+            self.assertEqual(row['polling_kind'],'on_demand')
+            self.assertIsNone(row['stale_after_s'])
 
     def test_active_mode_selects_only_actively_read_parameters(self):
-        for mode,address in [('pp',0x1019),('pv',0x4604),('home',0x1024)]:
-            self.assertFalse(self.row(address,6)['stale'])
-            self.assertTrue(self.row(address,2,mode)['stale'])
-        self.assertFalse(self.row(0x1019,6,'pv')['stale'])
-        self.assertFalse(self.row(0x102A,6,'pp')['stale'])
+        for mode,addresses in (
+            ('pp',(0x1003,0x100E,0x1017,0x1019,0x101B,0x101D,0x101F)),
+            ('home',(0x1003,0x1023,0x1024,0x1026,0x1028)),
+        ):
+            for address in addresses:
+                self.assertFalse(self.row(address,1000)['stale'])
+                row=self.row(address,2,mode)
+                self.assertTrue(row['stale'])
+                self.assertEqual(row['polling_kind'],'active')
+        for mode,address in (('pv',0x4604),('pv',0x1019),('pv',0x1003),
+                             ('pp',0x102A),('home',0x101B)):
+            self.assertFalse(self.row(address,1000,mode)['stale'])
+            self.assertEqual(self.row(address,1000,mode)['polling_kind'],'on_demand')
+
+    def test_static_di_and_jog_command_are_only_read_on_demand(self):
+        for address in range(0x0306,0x030E):
+            row=self.row(address,1000,'pv')
+            self.assertFalse(row['stale'])
+            self.assertEqual(row['polling_kind'],'on_demand')
+        for mode in (None,'pv','pp','home'):
+            row=self.row(0x0D0B,1000,mode)
+            self.assertFalse(row['stale'])
+            self.assertEqual(row['polling_kind'],'command')
+            self.assertIsNone(row['stale_after_s'])
 
     def test_fast_feedback_retains_fast_expiry(self):
         self.assertFalse(self.row(0x0B00,.9)['stale'])

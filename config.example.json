@@ -33,7 +33,7 @@
   "limit_margin_cm": 0.1,
   "motion_profile_verified": false,
   "max_move_pulse": 2860000,
-  "deadman_s": 1.0,
+  "deadman_s": 1.5,
   "poll_s": 0.2,
   "startup_grace_s": 2.0,
   "stall_s": 0.8,

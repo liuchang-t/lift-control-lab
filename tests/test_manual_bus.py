@@ -194,8 +194,7 @@ class ManualBusTests(unittest.IsolatedAsyncioTestCase):
         await self.send(6,0x0C0D,1)
         self.assertEqual(self.sim.regs[0x0C0D],1)
         await self.service.exit_manual()
-        with self.assertRaises(LabError):
-            await self.ctrl.arm()
+        self.assertTrue((await self.ctrl.reread())['failures'])
 
     async def test_new_manual_write_allowed_after_estop_without_clearing_normal_latch(self):
         await self.send(6,0x0D12,507)

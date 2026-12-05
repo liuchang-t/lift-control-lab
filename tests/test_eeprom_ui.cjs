@@ -3,7 +3,8 @@ const fs=require('node:fs');const path=require('node:path');const vm=require('no
 const nodes=new Map();
 function node(){return {dataset:{},style:{},children:[],value:'',hidden:false,disabled:false,events:{},classList:{add(){},remove(){}},addEventListener(name,fn){this.events[name]=fn;},replaceChildren(){this.children=[];},appendChild(x){this.children.push(x);},append(...xs){this.children.push(...xs);},click(){return this.events.click?.();}};}
 const get=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);};
-const context=vm.createContext({sessionStorage:{liftLabClient:'test'},document:{getElementById:get,createElement:node,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),EventSource:class{},Set,clearTimeout(){},clearInterval(){},setTimeout(){return 0;},setInterval(){return 0;},Date});
+let requestSerial=0;
+const context=vm.createContext({crypto:{randomUUID:()=>`ui-request-${++requestSerial}`},performance,AbortController,TypeError,sessionStorage:{liftLabClient:'test'},document:{getElementById:get,createElement:node,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),EventSource:class{},Set,clearTimeout(){},clearInterval(){},setTimeout(){return 0;},setInterval(){return 0;},Date});
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/log-buffer.js'),'utf8'),context);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8'),context);
 context.connected={connected:true,state:'connected',mode:'sim',current:{mode:'sim',host:'127.0.0.1',port:8899,slave_id:1,timeout:.5},saved:{mode:'sim',host:'127.0.0.1',port:8899,slave_id:1,timeout:.5}};
@@ -11,7 +12,7 @@ vm.runInContext('renderConnection(connected)',context);
 const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
 const css=fs.readFileSync(path.join(__dirname,'../web/style.css'),'utf8');
 assert.match(html,/id="eeprom"[^>]*aria-live="polite"/);
-assert.doesNotMatch(html,/集中平台对照|故障注入|data-inject|centralAcquire|id="acquire"|id="release"|id="lease"|允许控制|控制权/);assert.match(html,/>检查 \/ 恢复<\/button>/);
+assert.doesNotMatch(html,/集中平台对照|故障注入|data-inject|centralAcquire|id="acquire"|id="release"|id="lease"|允许控制|控制权/);assert.match(html,/>重新读取<\/button>/);
 assert.match(css,/height:100dvh/);assert.match(css,/overflow:hidden/);assert.match(css,/\.table-scroll\{overflow:auto/);
 for(const status of ['ok','warning','unknown']){context.event={status:{control_mode:'sim',implementation:'candidate',details:{eeprom_check:{status,value:status==='ok'?0:null,message:'P0C-13 '+status}}},lease:{}};vm.runInContext('render(event)',context);assert.equal(get('eeprom').dataset.status,status);assert.equal(get('eeprom').dataset.tip,'P0C-13 '+status);}
 context.event={status:{control_mode:'sim',implementation:'baseline',details:{}},lease:{}};vm.runInContext('render(event)',context);assert.match(get('eeprom').textContent,/冻结基线不提供/);assert.equal(get('home').disabled,true);assert.equal(get('resetFault').disabled,true);assert.equal(get('independentSpeeds').hidden,true);
@@ -80,7 +81,7 @@ vm.runInContext('renderConversion(units)',context);assert.equal(get('conversionS
 get('mechanicalCm').value='0.4';get('mechanicalCm').events.input();context.units.mechanical_cm_per_rev=.35;vm.runInContext('renderConversion(units)',context);assert.equal(get('mechanicalCm').value,'0.4');
 context.units.status='mismatch';context.units.path='ratio';context.units.effective_command_per_rev=5000;context.units.consistent=false;vm.runInContext('renderConversion(units)',context);assert.equal(get('conversionStatus').textContent,'驱动与配置不一致');assert.equal(get('conversionPath').textContent,'电子齿轮比');assert.equal(get('conversionEffective').textContent,5000);
 vm.runInContext('renderConversion(undefined)',context);assert.equal(get('conversionStatus').textContent,'驱动换算未确认');assert.equal(get('conversionEffective').textContent,'—');
-async function requests(){const calls=[];context.fetch=async(url,options)=>{calls.push({url,body:options.body?JSON.parse(options.body):undefined});return {ok:true,json:async()=>({})};};await vm.runInContext("saveSpeed('pp')",context);assert.deepEqual(calls[0].body,{action:'set_speed',mode:'pp',speed_cm_s:1.5});assert.equal(calls[0].url,'/api/devices/lift_pole_1/lift/control');get('manualFrame').value='01 06 10 03 00 03 00 00';await get('sendFrame').click();assert.equal(get('writeConfirm').hidden,false);assert.equal(calls.some(x=>x.url==='/api/manual/transaction'),false);get('manualFrame').events.input();assert.equal(get('writeConfirm').hidden,true);assert.equal(vm.runInContext('pendingFrame',context),null);console.log('UI contracts passed: fixed dashboard, independent speeds, readiness, registers, manual write confirmation and removed test panels.');}
+async function requests(){const calls=[];context.fetch=async(url,options)=>{calls.push({url,body:options.body?JSON.parse(options.body):undefined});return {ok:true,json:async()=>({})};};await vm.runInContext("saveSpeed('pp')",context);const {request_id,client_timing,...command}=calls[0].body;assert.deepEqual(command,{action:'set_speed',mode:'pp',speed_cm_s:1.5});assert.match(request_id,/^ui-request-/);assert.equal(client_timing.sent.event,'send');assert.ok(Number.isFinite(client_timing.sent.performance_ms));assert.equal(calls[0].url,'/api/devices/lift_pole_1/lift/control');get('manualFrame').value='01 06 10 03 00 03 00 00';await get('sendFrame').click();assert.equal(get('writeConfirm').hidden,false);assert.equal(calls.some(x=>x.url==='/api/manual/transaction'),false);get('manualFrame').events.input();assert.equal(get('writeConfirm').hidden,true);assert.equal(vm.runInContext('pendingFrame',context),null);console.log('UI contracts passed: fixed dashboard, independent speeds, readiness, registers, manual write confirmation and removed test panels.');}
 async function connectionRequests(){ vm.runInContext('connectionReading=false;readingReadiness=false',context);
   const calls=[];let state=JSON.parse(JSON.stringify(context.connected));state.connected=false;state.state='disconnected';
   context.fetch=async(url,options)=>{const body=options.body?JSON.parse(options.body):undefined;calls.push({url,body});if(url==='/api/connection/connect'){state.connected=true;state.state='connected';state.mode=body.mode;state.current={...body};}if(url==='/api/connection/disconnect'){state.connected=false;state.state='disconnected';}if(url==='/api/connection'&&body)state.saved={...body};const value=url.startsWith('/api/connection')?state:url==='/api/config'?{mode:state.mode,travel_cm:180}:{};return{ok:true,json:async()=>value};};
@@ -149,7 +150,7 @@ context.homeReady={status:{online:true,implementation:'candidate',details:{state
 vm.runInContext('readiness={manual:false};renderConnection(jogReal);render(homeReady)',context);
 for(const id of ['goto','min','max'])assert.equal(get(id).disabled,false);
 assert.equal(get('home').disabled,false);
-for(const change of [{position_trusted:false},{armed:false},{pending_stop:true},{state:'HOMING'},{state:'STARTING'}]){
+for(const change of [{position_trusted:false},{pending_stop:true},{state:'HOMING'},{state:'STARTING'}]){
   context.ppUnavailable={status:{...context.homeReady.status,details:{...context.homeReady.status.details,...change}}};
   vm.runInContext('render(ppUnavailable)',context);
   for(const id of ['goto','min','max'])assert.equal(get(id).disabled,true);
@@ -306,15 +307,25 @@ vm.runInContext('renderEstop(estopDetail)',context);
 assert.match(get('estopTitle').textContent,/已按下/);
 assert.match(get('estopHint').textContent,/清理待完成/);
 assert.match(get('estopError').textContent,/停止应答丢失/);
-assert.equal(get('estopResetBtn').disabled,true);
+assert.doesNotMatch(html,/id="estopResetBtn"/);
 assert.doesNotMatch(html,/aria-modal="true"/);
 assert.doesNotMatch(css,/\.estop-modal/);
 context.estopDetail={estop_active:false,estop_latched:true,estop_cleanup:{pending:false,error:''},estop_recovery:{state:'complete',alarm_after:0}};
 vm.runInContext('renderEstop(estopDetail)',context);
 assert.match(get('estopHint').textContent,/故障复位后报警为0/);
-assert.equal(get('estopResetBtn').disabled,false);
+assert.doesNotMatch(get('estopHint').textContent,/锁存待解除|检查 \/ 恢复/);
+context.estopDetail.software_estop_locked=true;vm.runInContext('renderEstop(estopDetail)',context);
+assert.match(get('estop').textContent,/解锁软件急停/);assert.equal(get('estop').ariaPressed,'true');
+context.estopDetail.software_estop_locked=false;vm.runInContext('renderEstop(estopDetail)',context);
+assert.equal(get('estop').textContent,'软件急停');assert.equal(get('estop').ariaPressed,'false');
 context.estopDetail.estop_recovery.alarm_after=0x620;
 vm.runInContext('renderEstop(estopDetail)',context);
 assert.match(get('estopHint').textContent,/0x620/);
 assert.doesNotMatch(get('estopHint').textContent,/报警为0|速度\/位置指令均已复位/);
 console.log('Hardware ESTOP UI: nonmodal status, actual cleanup and reset results, manual access retained.');
+
+context.unarmed={status:{online:true,implementation:'candidate',details:{state:'IDLE',armed:false,position_trusted:true}}};
+vm.runInContext('render(unarmed)',context);
+assert.equal(get('home').disabled,false);
+assert.equal(get('goto').disabled,false);
+assert.doesNotMatch(get('state').textContent,/待检查|已检查/);

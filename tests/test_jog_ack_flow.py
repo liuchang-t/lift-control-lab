@@ -114,12 +114,8 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.jog()
         await self.c.stop()
         self.s.trace.clear()
-        original=self.c.driver.sample
-        async def decaying_feedback():
-            data=await original()
-            data['speed_rpm']=80
-            return data
-        with patch.object(self.c.driver,'sample',side_effect=decaying_feedback):
+        self.c.sample['speed_rpm']=80
+        with patch.object(self.c.driver,'sample',side_effect=AssertionError('JOG must not sample')):
             for n,direction in enumerate(('up','down','up')):
                 await self.jog(direction,str(n))
                 self.assertEqual(self.c.sample['speed_rpm'],80)
@@ -160,7 +156,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.intent,'new')
         self.assertEqual(self.sim.motion,'down')
         await self.c.command(dict(action='estop',intent_id='old'))
-        self.assertFalse(self.c.armed)
+        self.assertTrue(self.c.emergency)
         # Hardware-compatible emergency path cancels local intent without JOG enable writes.
         self.assertIsNone(self.sim.motion)
         self.assertNotIn(0x0D0B, [a for a,v in self.writes()])
@@ -202,7 +198,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.c.command(dict(action='servo_disable'))
         self.s.trace.clear()
         await self.c.stop()
-        self.assertEqual(self.writes(),[(0x0d08,256)])
+        self.assertEqual(self.writes(),[(0x0d08,256),(0x0d08,0)])
         self.assertFalse(self.sim.enabled)
 
     async def test_new_jog_after_force_disable_uses_current_jog_readback(self):

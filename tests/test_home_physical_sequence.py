@@ -370,7 +370,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['given'] for r in events],[507,511])
         self.assertTrue(all(not r['completion_confirmed'] for r in events))
 
-    async def test_motion_during_hold_withdraws_force_di(self):
+    async def test_motion_during_hold_does_not_shorten_configured_transition(self):
         self.config.home_enable_hold_s=.03
         self.driver.home_enable_owned=True
         original=self.driver._read_words
@@ -379,9 +379,11 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
                 return [20]
             return await original(address,count)
         with patch.object(self.driver,'_read_words',side_effect=moving):
-            with self.assertRaisesRegex(LabError,'保持期间检测到运动'):
-                await self.driver.release_home_enable()
+            self.assertTrue(await self.driver.release_home_enable())
         self.assertIn((0x0D12,511),self.writes())
+        self.assertTrue(any(x['kind']=='home_di3_hold_elapsed' and x['given']==507 for x in self.trace.items))
+        self.assertFalse(any(x['kind']=='bus_disable_withdrawn' for x in self.trace.items))
+        self.assertEqual(self.sim.regs[0x0D11],0)
 
 
     async def test_601_seen_in_cleanup_feedback_defers_without_writes(self):

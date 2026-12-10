@@ -88,7 +88,7 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.ctrl.stop_confirmation,'ack')
         writes=self.writes()
         self.assertFalse(any(a in (0x0307,0x0D08,0x1003,0x0D11,0x0D12) for a,v in writes))
-        self.assertNotIn((0x0D0B,65),writes)
+        self.assertEqual(writes.count((0x0D0B,65)),4)
         self.assertEqual(self.ctrl.home_status,'complete')
         self.assertEqual(self.ctrl.zero,self.cfg.home_reference_pulse)
 

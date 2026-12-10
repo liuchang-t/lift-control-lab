@@ -109,7 +109,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.sim.inject('offline',False)
         await until(lambda:not self.ctrl.pending_stop)
         self.assertIsNone(self.sim.motion)
-        self.assertFalse(self.ctrl.armed)
+        self.assertIsNone(self.ctrl.mode)
+        self.assertFalse(self.ctrl.pending_stop)
 
     async def test_old_heartbeat_and_delayed_start_rejected(self):
         await self.jog()

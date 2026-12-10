@@ -47,6 +47,7 @@ class Driver:
         self.force_error = ''
         self.bus_enable_owned = False
         self.home_cleanup_serial = 0
+        self.bus_hold_notice = ''
         self.jog_context = False
         self.jog_running = False
         self.jog_enable_epoch = None  # Last acknowledged command, not power-stage feedback.
@@ -675,35 +676,42 @@ class Driver:
             return
         deadline=time.monotonic()+duration
         last_position=None
-        unsettled=False
+        reported=False
         self.transport.trace.add('home_di3_hold',given=given,seconds=duration,completion_confirmed=False)
-        while True:
-            checkpoint()
-            if not allow_fault_clear:
-                alarm=(await self._read_words(0x0B22,1))[0]
+        self.bus_hold_notice = ''
+        try:
+            while True:
                 checkpoint()
-                if describe(alarm)['code']==0x601:
-                    raise HomeFaultDeferred('601保留，需先人工处理使能状态再故障复位')
-            words=await self.read_force_inputs()
-            checkpoint()
-            expected=0 if given==507 else 1
-            if words!=[1,given] or self.force_observed['di3']!=expected:
-                raise LabError('总线运动收尾保持期间强制DI或DI3变化，停止状态待确认')
-            rpm=signed_word((await self._read_words(0x0B00,1))[0])
-            checkpoint()
-            position=registers_to_int32_le_word(await self._read_words(0x0B07,2))
-            checkpoint()
-            if abs(rpm)>1 or (last_position is not None and abs(position-last_position)>20):
-                if given!=511:
-                    raise StopNotSettled('总线运动收尾保持期间检测到运动，继续等待静止')
-                unsettled=True
-            last_position=position
-            if time.monotonic()>=deadline:
-                self.transport.trace.add('home_di3_hold_elapsed',given=given,completion_confirmed=False)
-                if unsettled:
-                    raise StopNotSettled('总线运动收尾保持期间检测到运动，继续等待静止')
-                return
-            await asyncio.sleep(min(.05,deadline-time.monotonic()))
+                if not allow_fault_clear:
+                    alarm=(await self._read_words(0x0B22,1))[0]
+                    checkpoint()
+                    if describe(alarm)['code']==0x601:
+                        raise HomeFaultDeferred('601保留，需先人工处理使能状态再故障复位')
+                words=await self.read_force_inputs()
+                checkpoint()
+                expected=0 if given==507 else 1
+                if words!=[1,given] or self.force_observed['di3']!=expected:
+                    raise LabError('总线运动收尾保持期间强制DI或DI3变化，停止状态待确认')
+                rpm=signed_word((await self._read_words(0x0B00,1))[0])
+                checkpoint()
+                position=registers_to_int32_le_word(await self._read_words(0x0B07,2))
+                checkpoint()
+                if abs(rpm)>1 or (last_position is not None and abs(position-last_position)>20):
+                    self.bus_hold_notice = ('失能切换保持期间观察到运动反馈；继续配置保持时间，'
+                                            '退出强制DI后核验静止')
+                    if not reported:
+                        self.transport.trace.add('bus_hold_motion_observed', given=given,
+                            speed_rpm=rpm, position_feedback=position,
+                            position_delta=None if last_position is None else position-last_position,
+                            intervention=False)
+                        reported=True
+                last_position=position
+                if time.monotonic()>=deadline:
+                    self.transport.trace.add('home_di3_hold_elapsed',given=given,completion_confirmed=False)
+                    return
+                await asyncio.sleep(min(.05,deadline-time.monotonic()))
+        finally:
+            self.bus_hold_notice = ''
 
     async def read_stop_feedback(self):
         rpm=signed_word((await self._read_words(0x0B00,1))[0])
@@ -1011,9 +1019,10 @@ class Driver:
             checkpoint()
             # Emergency handling retires the local JOG task without creating
             # another JOG enable request that could interfere with external buttons.
-            # Ordinary stop/release still cancels this tool's own JOG direction.
+            # Dedicated release withdraws JOG enable with 65. Global stop keeps
+            # its established sequence; the next JOG re-reads enable normally.
             if not emergency:
-                keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
+                keep_enabled=global_stop and (self.jog_running or self.jog_enable_epoch==self.transport.epoch)
                 try:
                     await self.jog_command(1 if keep_enabled else 65, checkpoint)
                 except Exception as exc:

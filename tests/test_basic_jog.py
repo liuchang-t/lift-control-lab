@@ -43,9 +43,9 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes(),[(0x4604,300),(0x0d0b,1),(0x0d0b,17)])
         self.assertEqual(self.sim.regs[0x0d11],0)
         await self.c.stop()
-        self.assertEqual(self.writes()[-1],(0x0d0b,1))
+        self.assertEqual(self.writes()[-1],(0x0d0b,65))
         self.assertIsNone(self.sim.motion)
-        self.assertTrue(self.sim.enabled)
+        self.assertFalse(self.sim.enabled)
 
     async def test_position_and_software_bounds_do_not_block_jog(self):
         self.sim.inject('physical_cm',.1)
@@ -221,7 +221,7 @@ class BasicJogTests(unittest.IsolatedAsyncioTestCase):
         await self.c.driver.renew_jog('down',lambda:None)
         self.assertEqual(self.writes().count((0x0d0b,33)),2)
         await self.c.stop()
-        self.assertEqual(self.writes()[-1],(0x0d0b,1))
+        self.assertEqual(self.writes()[-1],(0x0d0b,65))
         self.assertIsNone(self.sim.motion)
 
     async def test_consecutive_jog_after_idle_speed_returns_to_100(self):

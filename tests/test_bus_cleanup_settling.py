@@ -41,34 +41,57 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes().count((0x0d12,507)),1)
         self.assertEqual(self.writes().count((0x0d11,0)),2)
 
-    async def test_enable_hold_motion_does_not_claim_completion(self):
-        async def move(*args,**kwargs):raise StopNotSettled('moving in 507')
-        with patch.object(self.driver,'hold_home_di3',side_effect=move):
-            with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
-        self.assertTrue(self.driver.bus_enable_owned)
-        self.assertEqual(self.driver._bus_cleanup_tail[1],'stationary')
-        self.assertEqual(self.sim.regs[0x0d12],511)
-        self.assertEqual(self.sim.regs[0x0d11],0)
-        self.assertEqual(self.driver.home_cleanup_serial,0)
-        self.assertTrue(await self.driver.release_bus_enable())
-        self.assertEqual(self.writes().count((0x0d12,507)),1)
+    async def test_motion_during_both_holds_preserves_sequence_and_duration(self):
+        self.cfg.home_enable_hold_s=.12
+        self.cfg.home_disable_hold_s=.12
+        original=self.driver._read_words
+        count_position=0
+        notices=[]
+        async def moving(address,count):
+            nonlocal count_position
+            if self.sim.regs.get(0x0d11)==1:
+                notices.append(self.driver.bus_hold_notice)
+                if address==0x0b00:return [12]
+                if address==0x0b07:
+                    count_position+=1
+                    return [count_position*100,0]
+            return await original(address,count)
+        with patch.object(self.driver,'_read_words',side_effect=moving):
+            self.assertTrue(await self.driver.release_bus_enable())
+        self.assertEqual(self.writes(),[(0x0d08,0),(0x0307,0),(0x0d11,1),
+                                       (0x0d12,507),(0x0d12,511),(0x0d11,0)])
+        for given in (507,511):
+            begin=next(x for x in self.trace.items if x['kind']=='home_di3_hold' and x['given']==given)
+            end=next(x for x in self.trace.items if x['kind']=='home_di3_hold_elapsed' and x['given']==given)
+            self.assertGreaterEqual(end['at']-begin['at'],.12)
+        self.assertEqual(len([x for x in self.trace.items if x['kind']=='bus_hold_motion_observed']),2)
+        self.assertFalse(any(x['kind']=='bus_disable_withdrawn' for x in self.trace.items))
+        self.assertTrue(any(notices))
+        self.assertEqual(self.driver.bus_hold_notice,'')
 
     async def test_manual_ownership_handover_clears_pending_tail(self):
         self.driver._bus_cleanup_tail=(self.sim.epoch,'stationary')
         self.driver.bus_enable_owned=False
         self.assertIsNone(self.driver._bus_cleanup_tail)
 
-    async def test_real_hold_detects_motion_as_non_reference_failure(self):
-        self.cfg.home_disable_hold_s=.1
-        self.sim.regs[0x0d11]=1;self.sim.regs[0x0d12]=511
+    async def test_position_change_alone_is_diagnostic(self):
+        self.cfg.home_enable_hold_s=.12
+        self.sim.regs[0x0d11]=1;self.sim.regs[0x0d12]=507
         original=self.driver._read_words
-        async def speed(address,count):
-            if address==0x0b00:return [2]
+        position=0
+        async def feedback(address,count):
+            nonlocal position
+            if address==0x0b00:return [0]
+            if address==0x0b07:
+                position+=21
+                return [position,0]
             return await original(address,count)
-        with patch.object(self.driver,'_read_words',side_effect=speed):
-            with self.assertRaises(StopNotSettled) as caught:
-                await self.driver.hold_home_di3(511,lambda:None)
-        self.assertFalse(caught.exception.reference_lost)
+        with patch.object(self.driver,'_read_words',side_effect=feedback):
+            await self.driver.hold_home_di3(507,lambda:None)
+        observed=[x for x in self.trace.items if x['kind']=='bus_hold_motion_observed']
+        self.assertEqual(observed[0]['position_delta'],21)
+        self.assertFalse(observed[0]['intervention'])
+        self.assertEqual(self.writes(),[])
 
     async def test_pending_tail_is_not_reused_on_new_connection(self):
         self.driver._bus_cleanup_tail=(self.sim.epoch-1,'stationary')
@@ -111,12 +134,12 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
                 return [2]
             return await original(address,count)
         with patch.object(self.driver,'_read_words',side_effect=movement):
-            with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
+            self.assertTrue(await self.driver.release_bus_enable())
         self.assertIsNotNone(first_motion_at)
         self.assertGreaterEqual(time.monotonic()-first_motion_at,.10)
         self.assertEqual(self.sim.regs[0x0d11],0)
         self.assertTrue(any(x['kind']=='home_di3_hold_elapsed' and x.get('given')==511 for x in self.trace.items))
-        self.assertTrue(await self.driver.release_bus_enable())
+        self.assertFalse(self.driver.bus_enable_owned)
         self.assertEqual(self.writes().count((0x0d12,507)),1)
 
     async def test_507_error_with_disconnect_retains_withdrawal_and_never_reenables(self):
@@ -124,7 +147,7 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         async def fail_disable(address,value):
             if (address,value)==(0x0d12,511):raise TimeoutError('disconnected')
             return await original(address,value)
-        async def moving(*args,**kwargs):raise StopNotSettled('moving')
+        async def moving(*args,**kwargs):raise TimeoutError('hold read failed')
         with patch.object(self.driver,'hold_home_di3',side_effect=moving), patch.object(self.driver,'_write_register',side_effect=fail_disable):
             with self.assertRaises(TimeoutError):await self.driver.release_bus_enable()
         self.assertEqual(self.driver._bus_cleanup_tail[1],'abort_disable')

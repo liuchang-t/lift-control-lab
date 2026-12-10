@@ -101,6 +101,8 @@ def build_readiness(service, client):
         home_stopping = getattr(ctrl, 'mode', None) in ('home','pp') or getattr(ctrl.driver, 'bus_enable_owned', False)
         summary = '总线运动收尾：等待静止反馈与撤销使能给定' if home_stopping else '停止命令尚未确认应答，请稍后重新按住'
         steps.append('等待转速与位置稳定，再清除控制字并撤销P03-07给定。' if home_stopping else '等待停止命令应答；当前转速和位置见状态栏。')
+        if data.get('stop_notice'):
+            steps.append(data['stop_notice'])
         action('stop', '再次请求停止')
     elif not online:
         summary = '反馈离线或已过期'

@@ -37,8 +37,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
             result=await self.c.command({'action':action})
             self.assertIn((0x0D08,value),self.writes())
             if jog_value is None:
-                # 急停不写 P0D-11：写 1/65 会让驱动器挂起 JOG 使能请求，
-                # 之后外部按钮被判 Er.121。
+                # 急停保留总线停止序列，不附加 JOG 命令。
                 self.assertNotIn(0x0D0B,[a for a,v in self.writes()])
             else:
                 self.assertIn((0x0D0B,jog_value),self.writes())
@@ -76,7 +75,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.c.stop()
         self.assertEqual(self.sim.regs[0x0307],1)
         self.assertFalse(any(a in (0x0307,0x0D08) for a,v in self.writes()))
-        self.assertNotIn((0x0D0B,65),self.writes())
+        self.assertIn((0x0D0B,65),self.writes())
 
     async def test_jog_retires_owned_home_enable_once_before_direction(self):
         self.c.driver.home_enable_owned=True
@@ -98,7 +97,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         self.s.trace.clear()
         with patch.object(self.c,'observe',side_effect=AssertionError('stop must not wait for feedback')):
             result=await self.c.stop()
-        self.assertEqual(self.writes(),[(0x0d0b,1)])
+        self.assertEqual(self.writes(),[(0x0d0b,65)])
         self.assertEqual(result['details']['stop_confirmation'],'ack')
         self.assertEqual(result['details']['motion'],'stop_acknowledged')
         self.assertEqual(result['details']['speed_rpm'],200)
@@ -110,7 +109,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(guidance['can_jog_down'])
         self.assertNotIn('非本后端',guidance['summary'])
 
-    async def test_both_directions_restart_with_nonzero_feedback_and_no_enable_cycle(self):
+    async def test_both_directions_restart_with_nonzero_feedback_without_wait(self):
         await self.jog()
         await self.c.stop()
         self.s.trace.clear()
@@ -121,7 +120,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.c.sample['speed_rpm'],80)
                 await self.c.stop()
         commands=[v for a,v in self.writes() if a==0x0d0b]
-        self.assertEqual(commands,[17,1,33,1,17,1])
+        self.assertEqual(commands,[1,17,65,1,33,65,1,17,65])
         self.assertTrue(self.c.armed)
 
     async def test_parallel_http_stop_watchdog_and_duplicate_stop_share_one_write(self):
@@ -143,7 +142,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.c.epoch,epoch)
             resume.set()
             await asyncio.gather(first,watcher,duplicate)
-        self.assertEqual(self.writes(),[(0x0d0b,1)])
+        self.assertEqual(self.writes(),[(0x0d0b,65)])
 
     async def test_late_old_release_cannot_stop_new_direction(self):
         await self.jog('up','old')
@@ -165,7 +164,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.jog('up','old')
         self.s.trace.clear()
         await self.jog('down','new')
-        self.assertEqual([v for a,v in self.writes() if a==0x0d0b],[1,33])
+        self.assertEqual([v for a,v in self.writes() if a==0x0d0b],[65,1,33])
         self.assertEqual(self.c.intent,'new')
 
     async def test_speed_setting_needs_ack_not_immediate_readback(self):
@@ -208,3 +207,42 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         self.s.trace.clear()
         await self.jog('down','reenable')
         self.assertEqual([v for a,v in self.writes() if a==0x0d0b],[33])
+
+    async def test_late_heartbeat_after_release_cannot_restore_enable(self):
+        await self.jog('up','closed')
+        await self.c.command(dict(action='stop',intent_id='closed'))
+        self.assertEqual(self.writes()[-1],(0x0D0B,65))
+        self.s.trace.clear()
+        with self.assertRaises(LabError):
+            await self.c.command(dict(action='heartbeat',intent_id='closed'))
+        self.assertEqual(self.writes(),[])
+        await self.jog('down','fresh')
+        self.s.trace.clear()
+        with self.assertRaises(LabError):
+            await self.c.command(dict(action='heartbeat',intent_id='closed'))
+        self.assertEqual(self.writes(),[])
+        self.assertEqual(self.sim.motion,'down')
+
+    async def test_release_ack_precedes_new_start_without_fixed_wait(self):
+        await self.jog('up','old')
+        entered,resume=asyncio.Event(),asyncio.Event()
+        original=self.sim.transaction
+        async def delayed(request,*args,**kwargs):
+            if request[1:6]==bytes.fromhex('06 0d 0b 00 41'):
+                entered.set()
+                await resume.wait()
+            return await original(request,*args,**kwargs)
+        self.s.trace.clear()
+        with patch.object(self.sim,'transaction',side_effect=delayed):
+            release=asyncio.create_task(self.c.command(dict(action='stop',intent_id='old')))
+            await entered.wait()
+            with self.assertRaises(LabError):
+                await self.c.command(dict(action='heartbeat',intent_id='old'))
+            self.assertNotIn((0x0D0B,33),self.writes())
+            resume.set()
+            await release
+        # A fresh press can proceed immediately after ACK, even with old RPM feedback.
+        self.c.sample['speed_rpm']=100
+        with patch.object(self.c.driver,'sample',side_effect=AssertionError('no standstill wait')):
+            await self.jog('down','new')
+        self.assertEqual([v for a,v in self.writes() if a==0x0D0B],[65,1,33])

@@ -77,7 +77,7 @@ class CurrentEstopTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.sim.motion,direction)
                         self.s.trace.clear()
                         await self.c.command(dict(action='stop',intent_id=token))
-                        self.assertIn((0x0D0B,1),self.writes())
+                        self.assertIn((0x0D0B,65),self.writes())
                         self.assertIsNone(self.sim.motion)
                         self.assertEqual(self.c.stop_confirmation,'ack')
                         with self.assertRaises(LabError):
@@ -165,4 +165,4 @@ class CurrentEstopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes(),[])
         self.assertEqual(self.sim.motion,'up')
         await self.c.command(dict(action='stop',intent_id='new-intent'))
-        self.assertIn((0x0D0B,1),self.writes())
+        self.assertIn((0x0D0B,65),self.writes())

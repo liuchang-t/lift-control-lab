@@ -1219,7 +1219,7 @@ class Controller:
         data['home_exit_stage']=getattr(self.driver,'home_exit_stage',None)
         data['home_exit_pending']=self._home_exit_required
         data['stop_reason']=self.stop_reason
-        data['stop_notice']=self.stop_notice if self.pending_stop else ''
+        data['stop_notice']=(self.driver.bus_hold_notice or self.stop_notice) if self.pending_stop else ''
         data['stop_confirmation']=self.stop_confirmation
         data['position_reference']=self.reference.snapshot()
         data['motion_notice']='命令已应答，未检测到运动' if self.mode=='pv' and self.state=='MOVING' and self.jog_no_motion else ''

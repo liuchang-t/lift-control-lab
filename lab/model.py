@@ -64,7 +64,14 @@ class Config:
     poll_s: float = 0.2
     startup_grace_s: float = 2.0
     stall_s: float = 0.8
-    stop_timeout_s: float = 3.0
+    stop_timeout_s: float = 3.0  # HTTP wait budget; does not abort cleanup.
+    stop_sample_count: int = 3
+    stop_sample_interval_s: float = 0.06
+    stop_position_span: int = 20
+    di_wait_timeout_s: float = None
+    di_poll_interval_s: float = 0.05
+    servo_stop_timeout_s: float = None
+    stop_retry_interval_s: float = 0.05
     lease_s: float = 180.0
     release_enable_s: float = 0.0
     bridge_enabled: bool = False
@@ -79,6 +86,11 @@ class Config:
     mqtt_password: str = ""
 
     def __post_init__(self):
+        # Legacy stop_timeout_s supplied both waits. Seed independent values once.
+        if self.di_wait_timeout_s is None:
+            self.di_wait_timeout_s=self.stop_timeout_s
+        if self.servo_stop_timeout_s is None:
+            self.servo_stop_timeout_s=self.stop_timeout_s
         if not Path(self.state_file).is_absolute():
             self.state_file=str(ROOT/self.state_file)
         if self.min_pp_speed is None:
@@ -123,6 +135,13 @@ class Config:
         for name in ('home_enable_hold_s','home_disable_hold_s'):
             if not 0 <= finite(getattr(self,name)) <= 10:
                 raise ValueError(name+' 必须为0～10秒，实验性最短保持时间')
+        if type(self.stop_sample_count) is not int or self.stop_sample_count<2:
+            raise ValueError('stop_sample_count 必须为不小于2的整数')
+        if type(self.stop_position_span) is not int or self.stop_position_span<0:
+            raise ValueError('stop_position_span 必须为非负整数')
+        for name in ('stop_sample_interval_s','di_wait_timeout_s','di_poll_interval_s','servo_stop_timeout_s','stop_retry_interval_s'):
+            if type(getattr(self,name)) not in (int,float) or finite(getattr(self,name))<=0:
+                raise ValueError(name+' 必须为有限正数')
         if type(self.motion_profile_verified) is not bool:
             raise ValueError('motion_profile_verified 必须为布尔值')
         self.units.target(self.soft_upper_cm,self.home_reference_pulse)

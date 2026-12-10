@@ -652,7 +652,7 @@ class Service:
             except (ValueError,TypeError,ZeroDivisionError) as exc:
                 raise LabError(str(exc),400) from exc
         # Connection changes have a separate explicit stop/disconnect/connect lifecycle.
-        allowed={'pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2','pp_tolerance_cm','cm_per_rev','travel_cm','base_cm','max_pp_speed','max_pv_speed','min_pp_speed','min_pv_speed','max_move_pulse','deadman_s','poll_s','startup_grace_s','stall_s','release_enable_s','soft_lower_cm','soft_upper_cm','verified_deceleration_cm_s2','control_latency_s','limit_margin_cm','home_timeout_s','home_enable_hold_s','home_disable_hold_s','home_speed','home_creep_speed','home_acceleration'}
+        allowed={'stop_sample_count','stop_sample_interval_s','stop_position_span','di_wait_timeout_s','di_poll_interval_s','servo_stop_timeout_s','stop_retry_interval_s','stop_timeout_s','pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2','pp_tolerance_cm','cm_per_rev','travel_cm','base_cm','max_pp_speed','max_pv_speed','min_pp_speed','min_pv_speed','max_move_pulse','deadman_s','poll_s','startup_grace_s','stall_s','release_enable_s','soft_lower_cm','soft_upper_cm','verified_deceleration_cm_s2','control_latency_s','limit_margin_cm','home_timeout_s','home_enable_hold_s','home_disable_hold_s','home_speed','home_creep_speed','home_acceleration'}
         if set(body)-allowed:
             raise LabError('此处仅允许调整行程/速度/保护参数；连接参数请在连接设置中保存，再显式连接',400)
         if self.config.implementation=='candidate' and self.controller._sequence.locked():
@@ -666,7 +666,7 @@ class Service:
         values.update(body)
         candidate=Config(**values).validate()
         changed={key for key in body if getattr(candidate,key)!=getattr(self.config,key)}
-        pp_runtime_only=changed <= {'pp_tolerance_cm','pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2'}
+        pp_runtime_only=changed <= {'stop_sample_count','stop_sample_interval_s','stop_position_span','di_wait_timeout_s','di_poll_interval_s','servo_stop_timeout_s','stop_retry_interval_s','stop_timeout_s','home_enable_hold_s','home_disable_hold_s','pp_tolerance_cm','pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2'}
         for mode in ('pp','pv'):
             candidate.speed_pr(self.controller.speeds[mode],mode)
         if self.config.mode=='real':

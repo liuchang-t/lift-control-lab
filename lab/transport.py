@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import uuid
 import struct
 import time
 from collections import deque
 from baseline.lift_modbus import append_crc, validate_crc, int32_to_registers_le_word, registers_to_int32_le_word
 from .units import integer
 from .registers import RegisterMonitor
-from .bus_scheduler import BusScheduler
+from .bus_scheduler import BusScheduler, DiagnosticReadCancelled
 
 request_trace_context = contextvars.ContextVar("request_trace_context", default=None)
 
@@ -34,7 +35,8 @@ class Trace:
     def add(self, kind, **fields):
         self.serial += 1
         fields = dict(request_trace_context.get() or {}, **fields)
-        self.items.append(dict(id=self.serial, at=time.time(), monotonic_s=time.monotonic(), kind=kind, **fields))
+        item = dict(id=self.serial, at=time.time(), monotonic_s=time.monotonic(), kind=kind, **fields)
+        self.items.append(item)
 
     def tail(self, after=0):
         return dict(items=[item for item in self.items if item['id'] > after],
@@ -49,6 +51,7 @@ class Trace:
 class TcpTransport:
     def __init__(self, config, trace):
         self.config, self.trace = config, trace
+        self.trace_id = uuid.uuid4().hex
         self.lock = BusScheduler()
         self.reader = self.writer = None
         self.epoch = 0
@@ -80,10 +83,10 @@ class TcpTransport:
             try:
                 return await asyncio.wait_for(self._exchange(request, expected_length, before_send), self.config.timeout)
             except BaseException as exc:
-                self.trace.add("error", error=type(exc).__name__)
+                self.trace.add("diagnostic_read_cancelled" if isinstance(exc,DiagnosticReadCancelled) else "error", error=type(exc).__name__)
                 # A pre-send read may have yielded its slot to a stop. Cancelling
                 # that queued read must not close the stop's active connection.
-                if self.lock.owned_by(asyncio.current_task()):
+                if not isinstance(exc,DiagnosticReadCancelled) and self.lock.owned_by(asyncio.current_task()):
                     await self.close()
                 raise
 
@@ -100,7 +103,9 @@ class TcpTransport:
             raise ConnectionError("连接已主动断开，请显式连接")
         if before_send:
             before_send()
-        self.trace.add("tx", frame=request.hex(" "))
+        if len(request) > 1 and request[1] in (6,16):
+            self.write_generation = getattr(self, 'write_generation', 0) + 1
+        self.trace.add("tx", frame=request.hex(" "), transport_id=self.trace_id)
         self.writer.write(request)
         await self.writer.drain()
         header = await self.reader.readexactly(2)
@@ -114,7 +119,7 @@ class TcpTransport:
         else:
             response = header + await self.reader.readexactly(expected_length - 2)
         validate_crc(response)
-        self.trace.add("rx", frame=response.hex(" "))
+        self.trace.add("rx", frame=response.hex(" "), transport_id=self.trace_id)
         self.registers.observe(request, response, self.epoch)
         # RTU inter-frame silence; no pre/post read that could swallow another response.
         await asyncio.sleep(0.005)
@@ -130,6 +135,7 @@ class Simulator:
     """
     def __init__(self, config, trace):
         self.config, self.trace = config, trace
+        self.trace_id = uuid.uuid4().hex
         self.epoch = 1
         self.lock = BusScheduler()
         self.registers = RegisterMonitor()
@@ -300,7 +306,9 @@ class Simulator:
 
     async def _exchange(self, request, expected_length):
         self.tick()
-        self.trace.add("tx", frame=request.hex(" "))
+        if len(request) > 1 and request[1] in (6,16):
+            self.write_generation = getattr(self, 'write_generation', 0) + 1
+        self.trace.add("tx", frame=request.hex(" "), transport_id=self.trace_id)
         if self.faults["delay_ms"]:
             await asyncio.sleep(min(float(self.faults["delay_ms"])/1000, self.config.timeout))
         if self.faults["offline"]:
@@ -386,7 +394,7 @@ class Simulator:
             response = append_crc(request[:6])
         else:
             response = append_crc(bytes([slave, fn | 128, 1]))
-        self.trace.add("rx", frame=response.hex(" "))
+        self.trace.add("rx", frame=response.hex(" "), transport_id=self.trace_id)
         self.registers.observe(request, response, self.epoch)
         await asyncio.sleep(0)
         return response

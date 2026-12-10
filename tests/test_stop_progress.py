@@ -19,10 +19,12 @@ class StopProgressTests(unittest.IsolatedAsyncioTestCase):
         self.c.driver.stop=AsyncMock()
         self.c.driver.release_bus_enable=AsyncMock()
         self.moving=True
+        self.raw=100
         async def observe():
             self.c.sample_at=time.monotonic()
-            return dict(speed_rpm=100 if self.moving else 0,position_feedback=100,alarm_code=0)
-        self.c.observe=observe
+            if self.moving:self.raw+=100
+            return dict(speed_rpm=100 if self.moving else 0,position_feedback=self.raw,alarm_code=0)
+        self.c._observe_stop_feedback=observe
 
     async def asyncTearDown(self):
         self.c.pending_stop=False
@@ -39,7 +41,9 @@ class StopProgressTests(unittest.IsolatedAsyncioTestCase):
         self.c.driver.release_bus_enable.assert_not_awaited()
         with self.assertRaises(LabError):self.c._checkpoint(self.c.epoch)
         self.moving=False
-        self.assertTrue(await self.c._confirm_stop())
+        for _ in range(3):
+            if await self.c._confirm_stop():break
+        self.assertFalse(self.c.pending_stop)
         self.assertTrue(self.c.trusted)
         self.assertTrue(self.c.armed)
         self.assertEqual(self.c.state,'IDLE')

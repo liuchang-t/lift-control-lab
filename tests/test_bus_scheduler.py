@@ -217,6 +217,44 @@ class BusSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order,[0x0D08,0x0B03])
 
 
+    async def test_diagnostic_read_yields_to_control_and_stop(self):
+        from lab.bus_scheduler import bus_priority
+        await self.transport.lock.acquire()
+        async def diagnostic():
+            token=bus_priority.set(12)
+            try:return await self.read(0x0B02)
+            finally:bus_priority.reset(token)
+        slow=self.spawn(diagnostic())
+        await self.settle()
+        control=self.spawn(self.read(0x0D12))
+        stop=self.spawn(self.stop())
+        await self.settle()
+        self.transport.lock.release()
+        await asyncio.wait_for(asyncio.gather(slow,control,stop),1)
+        tx=[bytes.fromhex(x['frame']) for x in self.transport.trace.items if x['kind']=='tx']
+        self.assertEqual([int.from_bytes(f[2:4],'big') for f in tx],[0x0D08,0x0D12,0x0B02])
+
+
+
+    async def test_stop_feedback_precedes_normal_poll_but_follows_stop_write_and_di(self):
+        from lab.bus_scheduler import bus_priority
+        await self.transport.lock.acquire()
+        async def diagnostic():
+            token=bus_priority.set(12)
+            try:return await self.read(0x0B02)
+            finally:bus_priority.reset(token)
+        normal=self.spawn(self.read(0x0B00))
+        sampling=self.spawn(diagnostic())
+        di=self.spawn(self.read(0x0B03))
+        write=self.spawn(self.stop(0x0D12,511))
+        stop=self.spawn(self.stop())
+        await self.settle()
+        self.transport.lock.release()
+        await asyncio.wait_for(asyncio.gather(normal,sampling,di,write,stop),1)
+        frames=[bytes.fromhex(x['frame']) for x in self.transport.trace.items if x['kind']=='tx']
+        self.assertEqual([int.from_bytes(f[2:4],'big') for f in frames],[0x0D08,0x0D12,0x0B03,0x0B02,0x0B00])
+
+
 class FakeRtuStream:
     def __init__(self):
         self.buffer = bytearray()
@@ -330,3 +368,16 @@ class TcpBusSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.transport.lock.locked())
         self.assertEqual(len(self.stream.frames),1)
         self.assertEqual(self.stream.frames[0][1:6],bytes.fromhex('06 0d 08 01 00'))
+
+    async def test_diagnostic_cancel_before_frame_keeps_connection(self):
+        from lab.bus_scheduler import DiagnosticReadCancelled
+        calls=0
+        def guard():
+            nonlocal calls
+            calls+=1
+            if calls==2:raise DiagnosticReadCancelled('measurement superseded')
+        with self.assertRaises(DiagnosticReadCancelled):
+            await self.transport.transaction(build_read_holding_registers(1,0x0B02,1),7,before_send=guard)
+        self.assertEqual(self.stream.frames,[])
+        self.assertFalse(self.stream.closed)
+        self.assertIs(self.transport.writer,self.stream)

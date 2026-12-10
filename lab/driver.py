@@ -7,6 +7,8 @@ from baseline.lift_modbus import OukeServoLiftClient, normalize_alarm_code, form
 from .model import LabError
 from .alarms import describe, blocked, jog_blocked, home_blocked
 from baseline.lift_modbus import registers_to_int32_le_word, build_write_single_register, parse_write_single_register
+from .standstill import position_stable
+from .shared_reads import SharedReads, fresh_feedback
 from .units import command_units_per_revolution, signed_word
 from .registers import PREFLIGHT_GROUPS, MONITOR_ADDRESSES, MONITOR_GROUPS, MONITOR_INTERVAL, MONITOR_MAX_AGE, REFERENCE_ADDRESSES
 
@@ -19,6 +21,10 @@ class ParameterChanged(LabError):
 
 class StopNotSettled(LabError):
     reference_lost = False
+
+
+class HoldElapsed(Exception):
+    pass
 
 
 class HomeFaultDeferred(LabError):
@@ -54,6 +60,11 @@ class Driver:
         self.jog_last_sent = 0.
         self.home_exit_stage = None
         self._home_exit_edge_attempted = False
+        self.shared_reads = SharedReads(self.wire.read_registers, transport,
+            lambda: self._bus_cleanup_tail is not None or self.home_exit_in_progress)
+        self.wire.read_registers = self.shared_reads
+        self._exit_readback = None
+        self.disable_hold_active = False
 
     @property
     def bus_enable_owned(self):
@@ -99,6 +110,12 @@ class Driver:
                     fresh=fresh,error=self.force_error,completion_confirmed=False)
 
     async def write_force_input(self,address,value):
+        if (address,value)==(0x0D12,511):
+            async with self.transport.lock.burst():
+                return await self._write_force_input(address,value)
+        return await self._write_force_input(address,value)
+
+    async def _write_force_input(self,address,value):
         self.force_requested[address]=dict(value=value,epoch=self.transport.epoch)
         self.force_observed=None
         try:
@@ -228,11 +245,28 @@ class Driver:
             await self._check_block(address,count)
 
     async def _write_checked(self,address,values):
+        if address==0x0D12 and values==[511]:
+            async with self.transport.lock.burst():
+                return await self._write_checked_inner(address,values)
+        return await self._write_checked_inner(address,values)
+
+    async def _write_checked_inner(self,address,values):
         if len(values)==1:
             await self.wire.write_register(address,values[0])
         else:
             await self.wire.write_registers(address,values)
-        actual=await self._read_words(address,len(values))
+        combined = (address == 0x0D11 and values == [0] and
+                    (self._bus_cleanup_tail is not None or self.home_exit_stage == 'exit'))
+        actual=await self._read_words(address,2 if combined else len(values))
+        if combined:
+            if actual != [0,511]:
+                raise LabError('总线运动失能收尾读回不一致，停止状态待确认')
+            self._exit_readback = self.shared_reads.barrier()
+            di=(await self._read_words(0x0B03,1))[0]
+            self.force_observed=dict(selection=actual[0],given=actual[1],di3=(di>>2)&1,
+                                     di_monitor=di,at=time.monotonic(),epoch=self.transport.epoch)
+            self.force_error=''
+            actual = actual[:1]
         if actual!=values:
             raise ParameterChanged('自写参数 0x%04X 读回不一致'%address,address in REFERENCE_ADDRESSES)
         # Only a successful explicit write+readback updates the expectation.
@@ -644,7 +678,7 @@ class Driver:
         await step(self.wire.write_register,0x0D08,128)
 
     async def wait_home_di3(self, expected, checkpoint):
-        deadline=time.monotonic()+self.config.stop_timeout_s
+        deadline=time.monotonic()+self.config.di_wait_timeout_s
         observed=None
         self.transport.trace.add('home_di3_wait',expected=expected,completion_confirmed=False)
         while True:
@@ -668,13 +702,23 @@ class Driver:
                 return
             # Polling cadence only: no unconditional settling delay or inferred
             # power-stage completion. Every successful transition needs a fresh read.
-            await asyncio.sleep(min(.05,self.config.poll_s,max(0,deadline-time.monotonic())))
+            await asyncio.sleep(min(self.config.di_poll_interval_s,max(0,deadline-time.monotonic())))
 
     async def hold_home_di3(self, given, checkpoint, allow_fault_clear=False):
+        self.disable_hold_active=True
+        try:
+            return await self.hold_home_di3_inner(given, checkpoint, allow_fault_clear=allow_fault_clear)
+        finally:
+            self.disable_hold_active=False
+
+    async def hold_home_di3_inner(self, given, checkpoint, allow_fault_clear=False):
         duration=self.config.home_enable_hold_s if given==507 else self.config.home_disable_hold_s
         if duration<=0:
             return
         deadline=time.monotonic()+duration
+        def check_deadline():
+            if time.monotonic() >= deadline:
+                raise HoldElapsed()
         last_position=None
         reported=False
         self.transport.trace.add('home_di3_hold',given=given,seconds=duration,completion_confirmed=False)
@@ -682,18 +726,22 @@ class Driver:
         try:
             while True:
                 checkpoint()
+                check_deadline()
                 if not allow_fault_clear:
                     alarm=(await self._read_words(0x0B22,1))[0]
                     checkpoint()
                     if describe(alarm)['code']==0x601:
                         raise HomeFaultDeferred('601保留，需先人工处理使能状态再故障复位')
+                check_deadline()
                 words=await self.read_force_inputs()
                 checkpoint()
                 expected=0 if given==507 else 1
                 if words!=[1,given] or self.force_observed['di3']!=expected:
                     raise LabError('总线运动收尾保持期间强制DI或DI3变化，停止状态待确认')
+                check_deadline()
                 rpm=signed_word((await self._read_words(0x0B00,1))[0])
                 checkpoint()
+                check_deadline()
                 position=registers_to_int32_le_word(await self._read_words(0x0B07,2))
                 checkpoint()
                 if abs(rpm)>1 or (last_position is not None and abs(position-last_position)>20):
@@ -710,27 +758,47 @@ class Driver:
                     self.transport.trace.add('home_di3_hold_elapsed',given=given,completion_confirmed=False)
                     return
                 await asyncio.sleep(min(.05,deadline-time.monotonic()))
+        except HoldElapsed:
+            self.transport.trace.add('home_di3_hold_elapsed',given=given,completion_confirmed=False)
         finally:
             self.bus_hold_notice = ''
 
-    async def read_stop_feedback(self):
+    async def read_stop_feedback(self, deadline=None):
+        def check_deadline():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise HoldElapsed()
+        check_deadline()
         rpm=signed_word((await self._read_words(0x0B00,1))[0])
+        check_deadline()
         position=registers_to_int32_le_word(await self._read_words(0x0B07,2))
+        check_deadline()
         alarm=(await self._read_words(0x0B22,1))[0]
-        return dict(speed_rpm=rpm,position_feedback=position,alarm_code=describe(alarm)['code'])
+        return dict(speed_rpm=rpm,position_feedback=position,alarm_code=describe(alarm)['code'],alarm_raw=alarm)
 
-    async def stop_feedback_pair(self, checkpoint, stationary_samples=None):
+    async def stop_feedback_window(self, checkpoint, stationary_samples=None):
         if stationary_samples is not None:
-            pair,at=stationary_samples
+            samples,at=stationary_samples
             age=time.monotonic()-at
-            if 0<=age<=max(self.config.control_latency_s,self.config.poll_s*3):
+            if len(samples)>=self.config.stop_sample_count and 0<=age<=max(self.config.control_latency_s,self.config.poll_s*3):
                 checkpoint()
-                return pair
-        first=await self.read_stop_feedback()
-        checkpoint()
-        second=await self.read_stop_feedback()
-        checkpoint()
-        return first,second
+                return samples
+        self.shared_reads.feedback_users += 1
+        token = fresh_feedback.set(True)
+        key=self.shared_reads.barrier()
+        try:
+            samples=[]
+            for index in range(self.config.stop_sample_count):
+                if index:
+                    await asyncio.sleep(self.config.stop_sample_interval_s)
+                    checkpoint()
+                samples.append(await self.read_stop_feedback())
+                checkpoint()
+                if self.shared_reads.barrier()!=key:
+                    raise StopNotSettled('采样期间连接或写入状态变化，重新确认位置稳定')
+            return tuple(samples)
+        finally:
+            fresh_feedback.reset(token)
+            self.shared_reads.feedback_users -= 1
 
     @property
     def home_exit_in_progress(self):
@@ -746,7 +814,7 @@ class Driver:
         self._home_exit_edge_attempted=False
 
     async def _wait_home_exit_di(self,given,checkpoint):
-        deadline=time.monotonic()+self.config.stop_timeout_s
+        deadline=time.monotonic()+self.config.di_wait_timeout_s
         while True:
             checkpoint()
             remaining=deadline-time.monotonic()
@@ -759,14 +827,21 @@ class Driver:
                 self.transport.trace.add('home_exit_di_observed',given=given,di=di,
                                          completion_confirmed=False)
                 return
-            await asyncio.sleep(min(.05,self.config.poll_s,max(0,deadline-time.monotonic())))
+            await asyncio.sleep(min(self.config.di_poll_interval_s,max(0,deadline-time.monotonic())))
 
     async def _hold_home_exit_given(self,given,checkpoint):
+        self.disable_hold_active=True
+        try:
+            return await self._hold_home_exit_given_inner(given, checkpoint)
+        finally:
+            self.disable_hold_active=False
+
+    async def _hold_home_exit_given_inner(self,given,checkpoint):
         duration=self.config.home_enable_hold_s if given==475 else self.config.home_disable_hold_s
         deadline=time.monotonic()+duration
         self.transport.trace.add('home_exit_hold',given=given,seconds=duration,
                                  completion_confirmed=False)
-        while True:
+        while time.monotonic() < deadline:
             checkpoint()
             words=await self.read_force_inputs()
             checkpoint()
@@ -774,7 +849,12 @@ class Driver:
             di=self.force_observed['di_monitor']
             if words!=[1,given] or (di>>2)&1!=expected or (given==475 and di&32):
                 raise LabError('HOME退出保持期间DI给定或输入变化')
-            feedback=await self.read_stop_feedback()
+            if time.monotonic() >= deadline:
+                return
+            try:
+                feedback=await self.read_stop_feedback(deadline=deadline)
+            except HoldElapsed:
+                return
             checkpoint()
             self.transport.trace.add('home_exit_feedback',given=given,**feedback)
             # Movement is evidence, not a reason to strand the enable edge.
@@ -873,12 +953,13 @@ class Driver:
         """Compatibility entry point for existing HOME/JOG callers."""
         return await self.release_bus_enable(checkpoint, cancel, force)
 
-    async def release_bus_enable(self, checkpoint=lambda:None, cancel=False, force=False, stationary_samples=None):
+    async def release_bus_enable(self, checkpoint=lambda:None, cancel=False, force=False, stationary_samples=None, completion_confirmed=False):
         checkpoint()
         if self._bus_cleanup_tail is not None:
             if self._bus_cleanup_tail[0]==self.transport.epoch:
                 return await self._finish_bus_disable(checkpoint, force)
             self._bus_cleanup_tail=None
+        self.transport.trace.add('bus_disable_prepare')
         words=await self._read_words(0x0306,2)
         checkpoint()
         if not force and not self.home_enable_owned and words[1]!=1:
@@ -890,13 +971,12 @@ class Driver:
         self.home_enable_owned=True
         if cancel:
             await self.clear_motion_commands(checkpoint)
-        first,second=await self.stop_feedback_pair(checkpoint, stationary_samples)
-        if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
-            raise StopNotSettled('总线运动失能收尾等待静止，尚未切换强制DI')
-        if not force and (first['alarm_code']==0x601 or second['alarm_code']==0x601):
-            # Disabling itself can clear 601 on this drive. Reserve that operation
-            # for explicit operator disable controls, even if stop began earlier.
-            return False
+        if not completion_confirmed:
+            samples=await self.stop_feedback_window(checkpoint, stationary_samples)
+            if not position_stable(samples,self.config):
+                raise StopNotSettled('总线运动失能收尾等待静止，尚未切换强制DI')
+            if not force and any(sample['alarm_code']==0x601 for sample in samples):
+                return False
         try:
             for address,value in [(0x0D08,0),(0x0307,0),(0x0D11,1),
                                   (0x0D12,507),(0x0D12,511)]:
@@ -913,7 +993,8 @@ class Driver:
                 if address==0x0D11:
                     # Record before sending: a lost ACK may still mean force DI is active.
                     self._bus_cleanup_tail=(self.transport.epoch,'abort_disable')
-                await self._write_register(address,value)
+                async with self.transport.lock.burst():
+                    await self._write_register(address,value)
                 checkpoint()
                 if address==0x0D12 and value==511:
                     self._bus_cleanup_tail=(self.transport.epoch,'hold')
@@ -955,6 +1036,7 @@ class Driver:
         checkpoint()
         deferred=False
         unsettled=None
+        exit_readback=False
         await self.resume_bus_disable_abort(checkpoint)
         if self._bus_cleanup_tail[1]=='hold':
             try:
@@ -974,21 +1056,26 @@ class Driver:
         if self._bus_cleanup_tail[1]=='exit':
             await self._write_register(0x0D11,0)
             checkpoint()
+            exit_readback=self._exit_readback == self.shared_reads.barrier()
             self._bus_cleanup_tail=(self.transport.epoch,'stationary')
         if unsettled is not None:
             raise unsettled
-        words=await self.read_force_inputs()
+        if not exit_readback:
+            words=await self.read_force_inputs()
+            checkpoint()
+            if words!=[0,511]:
+                raise LabError('总线运动失能收尾读回不一致，停止状态待确认')
+        # Record one fresh final observation; micro-displacement and RPM tail
+        # do not restart standstill confirmation after the verified transition.
+        feedback=await self.read_stop_feedback()
         checkpoint()
-        if words!=[0,511]:
-            raise LabError('总线运动失能收尾读回不一致，停止状态待确认')
-        first,second=await self.stop_feedback_pair(checkpoint)
-        if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
-            raise StopNotSettled('失能给定已撤销，反馈尚未稳定，继续等待静止')
-        if deferred or (not force and (first['alarm_code']==0x601 or second['alarm_code']==0x601)):
+        self.transport.trace.add('bus_disable_final_feedback',**feedback)
+        if deferred or (not force and feedback['alarm_code']==0x601):
             return False
         self.jog_enable_epoch=None
         self.home_enable_owned=False
         self.home_cleanup_serial+=1
+        self.transport.trace.add('bus_disable_complete')
         return True
 
     async def set_force_servo_given(self, enabled, checkpoint):

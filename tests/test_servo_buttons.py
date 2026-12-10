@@ -155,8 +155,12 @@ class ServoButtonTests(unittest.IsolatedAsyncioTestCase):
         self.ctrl.driver.jog_context=True
         self.ctrl.driver.jog_running=True
         sample=await self.ctrl.driver.sample()
-        sample['speed_rpm']=30
-        with patch.object(self.ctrl,'observe',return_value=sample):
+        raw=0
+        async def moving():
+            nonlocal raw
+            raw+=100
+            return dict(sample,position_feedback=raw,speed_rpm=30)
+        with patch.object(self.ctrl,'_observe_stop_feedback',side_effect=moving):
             with self.assertRaises(LabError):
                 await self.ctrl.command({'action':'servo_disable'})
         self.assertFalse(any(a in (0x0D11,0x0D12) for a,v in self.writes()))

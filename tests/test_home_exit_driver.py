@@ -48,6 +48,7 @@ class HomeExitDriverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.frames()),count)
 
     async def test_motion_during_475_does_not_prevent_511_or_mode_exit(self):
+        self.config.home_enable_hold_s=.02
         moving=dict(speed_rpm=120,position_feedback=1000,alarm_code=0)
         with patch.object(self.driver,'read_stop_feedback',new=AsyncMock(return_value=moving)):
             await self.driver.terminate_home()
@@ -123,17 +124,17 @@ class HomeExitDriverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fresh_stationary_pair_is_reused_and_stale_pair_is_resampled(self):
         stopped=dict(speed_rpm=0,position_feedback=0,alarm_code=0)
-        pair=(stopped,stopped)
+        pair=(stopped,stopped,stopped)
         with patch.object(self.driver,'read_stop_feedback',new=AsyncMock(return_value=stopped)) as read:
-            result=await self.driver.stop_feedback_pair(lambda:None,(pair,time.monotonic()))
+            result=await self.driver.stop_feedback_window(lambda:None,(pair,time.monotonic()))
             self.assertEqual(result,pair)
             read.assert_not_awaited()
-            await self.driver.stop_feedback_pair(lambda:None,(pair,time.monotonic()-100))
-            self.assertEqual(read.await_count,2)
+            await self.driver.stop_feedback_window(lambda:None,(pair,time.monotonic()-100))
+            self.assertEqual(read.await_count,3)
 
     async def test_independent_normal_disable_still_checks_stationary_before_force(self):
-        moving=dict(speed_rpm=100,position_feedback=1000,alarm_code=0)
-        with patch.object(self.driver,'read_stop_feedback',new=AsyncMock(return_value=moving)):
+        moving=[dict(speed_rpm=0,position_feedback=p,alarm_code=0) for p in (1000,1050,1000)]
+        with patch.object(self.driver,'read_stop_feedback',new=AsyncMock(side_effect=moving)):
             with self.assertRaises(StopNotSettled):
                 await self.driver.release_bus_enable()
         self.assertFalse(self.writes())

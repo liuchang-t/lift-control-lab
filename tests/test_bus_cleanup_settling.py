@@ -98,19 +98,23 @@ class BusCleanupSettlingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.driver.release_bus_enable())
         self.assertEqual(self.writes().count((0x0d12,507)),1)
 
-    async def test_feedback_motion_after_force_exit_keeps_waiting_without_507(self):
+    async def test_feedback_motion_after_force_exit_is_recorded_without_waiting(self):
         original=self.driver.read_stop_feedback
+        raw=0
         async def moving():
+            nonlocal raw
             data=await original()
             if self.driver._bus_cleanup_tail and self.driver._bus_cleanup_tail[1]=='stationary':
-                data['speed_rpm']=2
+                raw+=100
+                data['position_feedback']=raw
             return data
         with patch.object(self.driver,'read_stop_feedback',side_effect=moving):
-            with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
-            with self.assertRaises(StopNotSettled):await self.driver.release_bus_enable()
+            self.assertTrue(await self.driver.release_bus_enable())
+        record=next(x for x in self.trace.items if x['kind']=='bus_disable_final_feedback')
+        self.assertEqual(record['position_feedback'],100)
         self.assertEqual(self.sim.regs[0x0d11],0)
         self.assertEqual(self.writes().count((0x0d12,507)),1)
-        self.assertTrue(await self.driver.release_bus_enable())
+        self.assertIsNone(await self.driver.release_bus_enable())
 
     async def test_hold_communication_error_is_not_settling(self):
         original=self.driver.hold_home_di3

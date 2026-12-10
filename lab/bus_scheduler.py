@@ -1,6 +1,14 @@
 """Frame-boundary priority scheduling; an in-flight RTU exchange is never split."""
 import asyncio
+import contextvars
+
+# Default reads use 20; dedicated stop feedback uses 12.
+bus_priority = contextvars.ContextVar("bus_priority", default=20)
 from contextlib import asynccontextmanager
+
+
+class DiagnosticReadCancelled(RuntimeError):
+    """A read-only observation was retired before transmission."""
 
 
 class BusScheduler:
@@ -11,6 +19,9 @@ class BusScheduler:
         self._serial = 0
         self._burst_owner = None
         self._burst_gate = asyncio.Lock()
+
+    def owns_burst(self):
+        return self._burst_owner is asyncio.current_task()
 
     def locked(self):
         return self._locked
@@ -26,6 +37,20 @@ class BusScheduler:
         value = int.from_bytes(request[4:6], 'big')
         return ((address == 0x0D08 and value in (0, 256, 512)) or
                 (address == 0x0D0B and value in (1, 65)))
+
+    @classmethod
+    def priority(cls, request):
+        if cls.is_stop(request):
+            return 0
+        if len(request)>=6:
+            function=request[1]
+            address=int.from_bytes(request[2:4],'big')
+            count=int.from_bytes(request[4:6],'big')
+            if function in (6,16):
+                return 5
+            if function==3 and any(address<=critical<address+count for critical in (0x0B03,0x0D11,0x0D12,0x0307)):
+                return 10
+        return bus_priority.get()
 
     def _wake(self):
         if self._locked:
@@ -103,7 +128,7 @@ class BusScheduler:
     @asynccontextmanager
     async def transaction(self, request):
         task = asyncio.current_task()
-        await self.acquire(0 if self.is_stop(request) else 20)
+        await self.acquire(self.priority(request))
         try:
             yield
         finally:

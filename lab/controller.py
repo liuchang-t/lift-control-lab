@@ -8,6 +8,8 @@ from .units import finite
 from .reference import ReferenceState
 from .alarms import blocked, describe, home_blocked
 from .driver import ParameterChanged, StopNotSettled
+from .standstill import position_stable, position_span
+from .bus_scheduler import bus_priority
 
 
 class MotionCancelled(LabError):
@@ -63,6 +65,10 @@ class Controller:
         self._sequence = asyncio.Lock()
         self._sample_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
+        self._stop_feedback_previous = None
+        self._stop_trace_epoch = None
+        self._completed_stop_epoch = None
+        self._completed_stop_connection = None
         self._tasks = []
         self._closed = False
         self._observed_motion = False
@@ -265,7 +271,7 @@ class Controller:
             self.closed.append(self.intent)
         self.intent = None
 
-    def _stop_intent(self, emergency=False, reason='', global_stop=False):
+    def _stop_intent(self, emergency=False, reason='', global_stop=False, completed=False):
         if emergency and self.mode=='home':
             self._home_exit_required=True
         self.jog_no_motion=False
@@ -280,6 +286,8 @@ class Controller:
         self._global_stop = global_stop or emergency or (self.pending_stop and self._global_stop)
         self.stop_confirmation=None
         self.epoch += 1
+        self._completed_stop_epoch=self.epoch if completed and not emergency else None
+        self._completed_stop_connection=self.driver.transport.epoch if completed and not emergency else None
         self._retire_intent()
         self._stop_emergency = emergency or (self.pending_stop and self._stop_emergency)
         self._stop_physical = self.estop_active or (self.pending_stop and self._stop_physical)
@@ -358,48 +366,87 @@ class Controller:
         async with self._sample_lock:
             sample_started = time.monotonic()
             data = await self.driver.sample()
-            now = time.monotonic()
-            await self._watch_estop(data.get('estop_active'), sample_started)
-            connection = self.driver.transport.epoch
-            # Coordinate-reset evidence is independent of TCP reconnection:
-            # serial servers may retain their socket while the drive restarts.
-            if self._reference_reset_observed(data):
-                self.reference.invalidate('位置计数归零且原回零完成状态消失，需重新回零')
-                self._fault('位置参考重置；请重新回零')
-            if connection != self.transport_epoch:
-                self.transport_epoch = connection
-                if self.sample_at:
-                    self.reference.require_verification('通信恢复，待核对位置及坐标参数')
-                    self._fault('通信连接已恢复，后台将核对当前状态')
-            raw = data['position_feedback']
-            self._observed_motion=abs(data['speed_rpm'])>1 or (self.last_raw is not None and abs(raw-self.last_raw)>2)
-            if self.trusted and self.mode not in (None, 'pv') and self.last_raw is not None:
-                elapsed = max(0,now-self.last_raw_at)
-                allowed = self.config.pulse(2)+max(self.config.max_pp_speed,self.config.max_pv_speed)*elapsed*1.5
-                if abs(raw-self.last_raw) > allowed:
-                    self.reference.require_verification('位置反馈跳变，待复读核对')
-                    self._fault('位置反馈跳变，等待反馈及参数核验')
-            alarm = data['alarm']
-            if alarm['reference_lost']:
-                self.reference.invalidate(alarm['text']+'：位置计数或反馈异常')
-            elif alarm.get('reference_suspect'):
-                self.reference.require_verification(alarm['text']+'：编码器反馈待核验')
-            if alarm['raw_code'] != self._last_alarm:
-                self._last_alarm = alarm['raw_code']
-                event=dict(alarm,observed_at=time.time())
-                self.alarms.append(event)
-                self.trace.add('alarm_changed',**event)
-            if self.mode=='home' and self.home_triggered and not data['home_attained']:
-                self.home_seen_incomplete=True
-            if self.mode=='home' and self.home_triggered and data['lower_limit'] and not data['upper_limit']:
-                self.home_seen_lower=True
-                self.home_phase='leaving_lower'
-            if self.mode=='home' and self.home_triggered and self.home_seen_lower and not data['lower_limit']:
-                self.home_seen_release=True
-                self.home_phase='settling'
-            self.last_raw,self.last_raw_at=raw,now
-            self.sample,self.sample_at=data,now
-            return data
+            return await self._accept_observation(data, sample_started)
+
+    async def _observe_stop_di(self):
+        if not (self._stop_physical or self.estop_active or self._estop_clear_pending):
+            return
+        started=time.monotonic()
+        di=(await self.driver._read_words(0x0B03,1))[0]
+        logic=self.sample.get('di6_logic')
+        if self.sample.get('di6_function')==34 and logic in (0,1):
+            active=bool(di&32) if logic==1 else not bool(di&32)
+            self.sample.update(di_monitor=di,estop_active=active)
+            await self._watch_estop(active,min(started,self.driver.shared_reads.di_started or started))
+
+    async def _observe_stop_feedback(self):
+        async with self._sample_lock:
+            started=time.monotonic()
+            token=bus_priority.set(12)
+            try:
+                feedback=await self.driver.read_stop_feedback()
+            finally:
+                bus_priority.reset(token)
+            data=dict(self.sample)
+            data.update(feedback)
+            data['alarm_raw']=feedback.get('alarm_raw',feedback['alarm_code'])
+            data['alarm']=describe(data['alarm_raw'])
+            data['alarm_text']=data['alarm']['text']
+            # Preserve the established reboot evidence check without reading a
+            # whole status group for every stop sample.
+            if (self.reference.established and self.mode!='home' and self.last_raw not in (None,0)
+                    and data['position_feedback']==0 and self.sample.get('home_attained')):
+                data['status_word']=(await self.driver._read_words(0x0B04,1))[0]
+                data['home_attained']=bool(data['status_word']&8)
+            result=await self._accept_observation(data,started,full=False)
+            self.trace.add('stop_feedback_sample',speed_rpm=result['speed_rpm'],
+                           position_feedback=result['position_feedback'],alarm_code=result['alarm_code'])
+            return result
+
+    async def _accept_observation(self, data, sample_started, full=True):
+        now = time.monotonic()
+        if full:
+            await self._watch_estop(data.get('estop_active'), min(sample_started, self.driver.shared_reads.di_started or sample_started))
+        connection = self.driver.transport.epoch
+        # Coordinate-reset evidence is independent of TCP reconnection:
+        # serial servers may retain their socket while the drive restarts.
+        if self._reference_reset_observed(data):
+            self.reference.invalidate('位置计数归零且原回零完成状态消失，需重新回零')
+            self._fault('位置参考重置；请重新回零')
+        if connection != self.transport_epoch:
+            self.transport_epoch = connection
+            if self.sample_at:
+                self.reference.require_verification('通信恢复，待核对位置及坐标参数')
+                self._fault('通信连接已恢复，后台将核对当前状态')
+        raw = data['position_feedback']
+        self._observed_motion=abs(data['speed_rpm'])>1 or (self.last_raw is not None and abs(raw-self.last_raw)>2)
+        if self.trusted and self.mode not in (None, 'pv') and self.last_raw is not None:
+            elapsed = max(0,now-self.last_raw_at)
+            allowed = self.config.pulse(2)+max(self.config.max_pp_speed,self.config.max_pv_speed)*elapsed*1.5
+            if abs(raw-self.last_raw) > allowed:
+                self.reference.require_verification('位置反馈跳变，待复读核对')
+                self._fault('位置反馈跳变，等待反馈及参数核验')
+        alarm = data['alarm']
+        if alarm['reference_lost']:
+            self.reference.invalidate(alarm['text']+'：位置计数或反馈异常')
+        elif alarm.get('reference_suspect'):
+            self.reference.require_verification(alarm['text']+'：编码器反馈待核验')
+        if alarm['raw_code'] != self._last_alarm:
+            self._last_alarm = alarm['raw_code']
+            event=dict(alarm,observed_at=time.time())
+            self.alarms.append(event)
+            self.trace.add('alarm_changed',**event)
+        if full and self.mode=='home' and self.home_triggered and not data['home_attained']:
+            self.home_seen_incomplete=True
+        if full and self.mode=='home' and self.home_triggered and data['lower_limit'] and not data['upper_limit']:
+            self.home_seen_lower=True
+            self.home_phase='leaving_lower'
+        if full and self.mode=='home' and self.home_triggered and self.home_seen_lower and not data['lower_limit']:
+            self.home_seen_release=True
+            self.home_phase='settling'
+        self.last_raw,self.last_raw_at=raw,now
+        self.sample,self.sample_at=data,now
+        return data
 
     async def reset_estop(self):
         """Unlock the software button only; never replay motion or cancel cleanup."""
@@ -499,6 +546,31 @@ class Controller:
         """Compatibility entry: read only; hardware_confirmed is obsolete."""
         return await self.reread()
 
+    async def _stop_feedback_window(self, checkpoint):
+        key=(self.epoch,self.driver.shared_reads.barrier())
+        previous=self._stop_feedback_previous
+        self._stop_feedback_previous=None
+        samples=[]
+        at=None
+        if (previous is not None and previous[2]==key
+                and 0<=time.monotonic()-previous[1]<=max(self.config.control_latency_s,self.config.poll_s*3)):
+            samples=list(previous[0][-self.config.stop_sample_count+1:])
+            at=previous[1]
+        while len(samples)<self.config.stop_sample_count:
+            if at is not None:
+                await asyncio.sleep(max(0,self.config.stop_sample_interval_s-(time.monotonic()-at)))
+                checkpoint()
+            samples.append(await self._observe_stop_feedback())
+            checkpoint()
+            at=time.monotonic()
+            current=(self.epoch,self.driver.shared_reads.barrier())
+            if current!=key:
+                if current[1][0]!=key[1][0]:
+                    self._stop_sent_epoch=self._stop_commands_epoch=None
+                return None
+        self._stop_feedback_previous=(tuple(samples),at,key)
+        return tuple(samples),at
+
     async def _confirm_stop(self):
         async with self._stop_lock:
             if not self.pending_stop:
@@ -534,6 +606,9 @@ class Controller:
                 await self.driver.resume_bus_disable_abort(checkpoint)
                 checkpoint()
                 self.stop_notice='停止及取消指令已应答，正在确认静止及收尾'
+                if self._stop_trace_epoch!=issued:
+                    self._stop_trace_epoch=issued
+                    self.trace.add('stop_commands_confirmed',epoch=issued)
             except MotionCancelled:
                 return not self.pending_stop
             if self._home_exit_required:
@@ -545,23 +620,38 @@ class Controller:
                 finally:
                     # Discard DI reads begun before a force-input transition ended.
                     self._di6_ignore_before=time.monotonic()
-            moving_now=False
-            if not ack_only:
-                first=await self.observe()
-                await asyncio.sleep(.06)
-                second=await self.observe()
-                stationary_at=time.monotonic()
-                moving_now=(abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1
-                            or abs(first['position_feedback']-second['position_feedback'])>20)
-                # Command ACK does not establish physical standstill.
-                if moving_now:
+            completed=(self._completed_stop_epoch==issued and self._completed_stop_connection==self.driver.transport.epoch
+                       and not estop_stop and not self._stop_physical)
+            samples=()
+            stationary_at=0.
+            if completed:
+                self.trace.add('stop_completion_reused',epoch=issued,mode=self.mode)
+            if not ack_only and not completed:
+                # Release-triggered stop/clear writes must precede the sample
+                # generation, just like the initial stop/cancel prefix.
+                await self._observe_stop_di()
+                checkpoint()
+                window=await self._stop_feedback_window(checkpoint)
+                if window is None:
                     return False
+                samples,stationary_at=window
+                if not position_stable(samples,self.config):
+                    return False
+                self.trace.add('stop_stationary_confirmed',epoch=issued,
+                               criterion='position_window',sample_count=len(samples),
+                               position_span=position_span(samples),
+                               speed_first=samples[0]['speed_rpm'],speed_second=samples[-1]['speed_rpm'],
+                               speed_samples=[sample['speed_rpm'] for sample in samples],
+                               position_delta=samples[-1]['position_feedback']-samples[0]['position_feedback'])
             if issued!=self.epoch:
                 return False
-            defer_home_fault=(not ack_only and (first['alarm_code']==0x601 or second['alarm_code']==0x601))
+            defer_home_fault=(not ack_only and any(sample['alarm_code']==0x601 for sample in samples))
             if not estop_stop and not ack_only and not defer_home_fault:
                 try:
-                    cleaned=await self.driver.release_bus_enable(checkpoint,stationary_samples=((first,second),stationary_at))
+                    if completed:
+                        cleaned=await self.driver.release_bus_enable(checkpoint,completion_confirmed=True)
+                    else:
+                        cleaned=await self.driver.release_bus_enable(checkpoint,stationary_samples=(samples,stationary_at))
                     checkpoint()
                     defer_home_fault=cleaned is False
                 except StopNotSettled:
@@ -588,7 +678,7 @@ class Controller:
             elif self.mode=='pp' and not defer_home_fault:
                 self.position_status='stopped'
                 self.position_detail='停止已确认，收尾已结束'
-            self.stop_confirmation='ack' if ack_only else 'feedback'
+            self.stop_confirmation='ack' if ack_only else ('drive_complete' if completed else 'feedback')
             self.pending_stop=False
             self._stop_emergency=self._stop_physical=False
             self.stop_notice=''
@@ -633,7 +723,7 @@ class Controller:
                 if issued!=self.epoch or not self.pending_stop:
                     return self.snapshot()
                 self._stop_wait_error(exc)
-            await asyncio.sleep(.05)
+            await asyncio.sleep(self.config.stop_retry_interval_s)
         if (self.pending_stop and self.state=='STOPPING' and self._stop_sent_epoch==self.epoch
                 and self.sample_at and time.monotonic()-self.sample_at<=self.config.control_latency_s):
             self.trace.add('stop_pending',notice=self.stop_notice)
@@ -826,21 +916,20 @@ class Controller:
                 # Send only STOP, never the previous PP/HOME disable program.
                 await self.driver.stop(False,checkpoint,global_stop=True)
                 checkpoint()
-                deadline=time.monotonic()+self.config.stop_timeout_s
-                first=await self.observe()
+                deadline=time.monotonic()+self.config.servo_stop_timeout_s
+                samples=[await self._observe_stop_feedback()]
                 checkpoint()
                 while True:
                     remaining=deadline-time.monotonic()
                     if remaining<=0:
                         raise LabError('未确认静止，尚未切换使能给定')
-                    await asyncio.sleep(min(.06,remaining))
+                    await asyncio.sleep(self.config.stop_sample_interval_s)
                     checkpoint()
-                    second=await self.observe()
+                    samples.append(await self._observe_stop_feedback())
                     checkpoint()
-                    if (abs(first['speed_rpm'])<=1 and abs(second['speed_rpm'])<=1 and
-                            abs(first['position_feedback']-second['position_feedback'])<=20):
+                    samples=samples[-self.config.stop_sample_count:]
+                    if position_stable(samples,self.config):
                         break
-                    first=second
                 self.stop_confirmation='feedback'
                 self.trace.add('servo_stationary_confirmed',enabled=enabled)
                 await self.driver.set_force_servo_given(enabled,checkpoint)
@@ -1052,23 +1141,10 @@ class Controller:
         if not self.home_seen_incomplete or not data['home_attained']:
             self.home_stable=0
             return
-        if not self.home_seen_lower or not self.home_seen_release:
-            self.home_notice='未观察到本次负限位触发和释放，不能建立参考'
-            self.home_stable=0
-            return
-        if data['lower_limit'] or data['upper_limit']:
-            self.home_notice='回零完成但限位仍有效，不能建立参考'
-            self.home_stable=0
-            return
         raw=data['position_feedback']
-        if abs(raw-self.config.home_reference_pulse)>self.config.pulse(self.config.home_tolerance_cm):
-            self.home_notice='回零完成位置与确认的原点偏移不符；不以最终反馈任意重置零点'
-            self.home_stable=0
-            return
-        stable=abs(data['speed_rpm'])<=1 and self.home_last_raw is not None and abs(raw-self.home_last_raw)<=20
-        self.home_last_raw=raw
-        self.home_stable=self.home_stable+1 if stable else 0
-        if self.home_stable>=2 and self.home_connection==self.driver.transport.epoch and self.state=='HOMING':
+        # This task's incomplete->complete status establishes completion.
+        # DI/position remain observations, not another host arrival gate.
+        if self.home_connection==self.driver.transport.epoch and self.state=='HOMING':
             issued=self.epoch
             await asyncio.get_running_loop().run_in_executor(None,self.store.save,self.config.home_reference_pulse)
             if issued!=self.epoch or self.pending_stop or self.state!='HOMING':
@@ -1078,7 +1154,7 @@ class Controller:
             self.home_status='complete'
             self.home_phase='complete'
             self.home_triggered=False
-            self._stop_intent()
+            self._stop_intent(completed=True)
             self.trace.add('home_confirmed',reference_pulse=self.zero,final_raw=raw)
 
     async def _monitor_motion(self,data):
@@ -1109,20 +1185,16 @@ class Controller:
                 return
             raw=data['position_feedback']
             in_target=abs(height-self.target_cm)<=self.config.pp_tolerance_cm
-            stationary=abs(data['speed_rpm'])<=1
-            stable=stationary and self.position_last_raw is not None and abs(raw-self.position_last_raw)<=20
-            self.position_last_raw=raw
             reached=bool(data['status_word'] & 1)
-            self.position_stable=self.position_stable+1 if in_target and stable and reached else 0
-            self.pp_no_motion=self._stalled(data,time.monotonic()) and not (in_target and stationary)
-            if in_target and stationary:
+            self.pp_no_motion=self._stalled(data,time.monotonic()) and not in_target
+            if in_target:
                 self.position_status='settling'
-                self.position_detail='核对位置稳定' if reached else '已进入目标范围，等待驱动到位信号'
+                self.position_detail='驱动到位，准备失能收尾' if reached else '已进入目标范围，等待驱动到位信号'
             else:
                 self.position_status='moving'
                 self.position_detail='定位指令已应答，未检测到运动' if self.pp_no_motion else '正在定位'
-            if self.position_stable>=2 and self.position_connection==self.driver.transport.epoch:
-                self._stop_intent(reason='目标到位')
+            if in_target and reached and self.position_connection==self.driver.transport.epoch:
+                self._stop_intent(reason='目标到位',completed=True)
                 self.trace.add('position_reached',target_cm=self.position_target_cm,actual_cm=height,tolerance_cm=self.config.pp_tolerance_cm)
             return
 
@@ -1135,6 +1207,11 @@ class Controller:
 
     async def _poll_loop(self):
         while not self._closed:
+            # Stop confirmation owns fresh motion feedback. Ordinary status
+            # polling resumes during the configured holds and after cleanup.
+            if self.pending_stop and not self.driver.disable_hold_active:
+                await asyncio.sleep(.02)
+                continue
             try:
                 data=await self.observe()
                 if data['eeprom_write']!=0 and self.mode in ('pp','home'):
@@ -1190,7 +1267,7 @@ class Controller:
                 except Exception as exc:
                     if issued==self.epoch and self.pending_stop:
                         self._stop_wait_error(exc)
-            await asyncio.sleep(.05)
+            await asyncio.sleep(self.config.stop_retry_interval_s if self.pending_stop else .05)
 
     async def _fast_estop_loop(self):
         """Observe DI6 edges; motion cancellation is performed while ESTOP is held."""
@@ -1201,6 +1278,7 @@ class Controller:
                 if fn == 34 and logic in (0, 1):
                     sample_started = time.monotonic()
                     monitor = (await self.driver.wire.read_registers(0x0B03, 1))[0]
+                    sample_started = min(sample_started, self.driver.shared_reads.di_started or sample_started)
                     level = (int(monitor) >> 5) & 1
                     active = (level == 1) if logic == 1 else (level == 0)
                     await self._watch_estop(active, sample_started)

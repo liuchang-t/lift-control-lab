@@ -158,8 +158,8 @@ class EstopDi6Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_estop_with_moving_feedback_is_not_stop_confirmed(self):
         self.c._stop_intent(emergency=True)
-        sample = dict(self.c.sample, speed_rpm=100, position_feedback=1000)
-        with patch.object(self.c, 'observe', new=AsyncMock(return_value=sample)):
+        samples = [dict(self.c.sample, speed_rpm=100, position_feedback=p, alarm_code=0) for p in (1000,1100,1200)]
+        with patch.object(self.c, '_observe_stop_feedback', new=AsyncMock(side_effect=samples)):
             self.assertFalse(await self.c._confirm_stop())
         self.assertTrue(self.c.pending_stop)
         self.assertIsNone(self.c.stop_confirmation)

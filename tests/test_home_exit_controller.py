@@ -98,11 +98,11 @@ class HomeExitControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_home_exit_commands_precede_stationary_observation(self):
         await self.home()
-        original=self.c.observe
+        original=self.c._observe_stop_feedback
         async def observe():
             self.assertEqual(self.sim.regs[0x1003],3,'HOME exit must precede controller stationary wait')
             return await original()
-        with patch.object(self.c,'observe',side_effect=observe):
+        with patch.object(self.c,'_observe_stop_feedback',side_effect=observe):
             await self.c.stop(emergency=True)
         self.assertFalse(self.c.pending_stop)
 
@@ -223,11 +223,14 @@ class HomeExitControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.home()
         self.sim.estop_low=True
         await self.c.observe()
-        original=self.c.observe
+        original=self.c._observe_stop_feedback
+        raw=0
         async def moving():
+            nonlocal raw
+            raw+=100
             data=await original()
-            return dict(data,speed_rpm=100)
-        with patch.object(self.c,'observe',side_effect=moving):
+            return dict(data,speed_rpm=100,position_feedback=raw)
+        with patch.object(self.c,'_observe_stop_feedback',side_effect=moving):
             self.assertFalse(await self.c._confirm_stop())
             self.assertFalse(self.c._home_exit_required)
             self.assertEqual(self.sim.regs[0x1003],3)

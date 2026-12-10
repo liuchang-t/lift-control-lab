@@ -110,7 +110,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sim.regs[0x0307],1)
         self.assertNotIn((0x0307,0),self.writes())
 
-    async def test_observed_deceleration_release_and_completion_require_stationary_feedback(self):
+    async def test_observed_home_completion_does_not_wait_for_rpm_tail(self):
         await self.driver.read_parameters()
         await self.driver.read_force_inputs()
         self.ctrl.mode='home'; self.ctrl.state='HOMING'
@@ -134,7 +134,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.driver,'sample',side_effect=sample):
                 current=await self.ctrl.observe()
             await self.ctrl._monitor_home(current)
-            if i<len(trajectory)-1:
+            if not done:
                 self.assertFalse(self.ctrl.trusted)
                 self.assertFalse(self.ctrl.pending_stop,self.ctrl.fault)
         self.assertTrue(self.ctrl.trusted)
@@ -146,8 +146,12 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.ctrl._stop_intent()
         data=await self.driver.sample()
         data.update(speed_rpm=20)
-        async def moving(): return data
-        with patch.object(self.ctrl,'observe',side_effect=moving):
+        raw=0
+        async def moving():
+            nonlocal raw
+            raw+=100
+            return dict(data,position_feedback=raw)
+        with patch.object(self.ctrl,'_observe_stop_feedback',side_effect=moving):
             self.assertFalse(await self.ctrl._confirm_stop())
             self.assertFalse(await self.ctrl._confirm_stop())
         self.assertEqual(self.writes().count((0x0D08,256)),1)
@@ -178,8 +182,8 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_moving_feedback_prevents_cleanup_force_transition(self):
         self.driver.home_enable_owned=True
         sample=await self.driver.sample()
-        sample['speed_rpm']=20
-        with patch.object(self.driver,'read_stop_feedback',return_value=sample):
+        samples=[dict(sample,speed_rpm=0,position_feedback=p) for p in (100,200,300)]
+        with patch.object(self.driver,'read_stop_feedback',side_effect=samples):
             with self.assertRaises(LabError):
                 await self.driver.release_home_enable()
         self.assertFalse(any(a in (0x0D11,0x0D12) for a,v in self.writes()))
@@ -225,7 +229,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         for i,(address,value) in zip(indices,expected):
             self.assertEqual(frames[i+1][1],3)
             self.assertEqual(int.from_bytes(frames[i+1][2:4],'big'),address)
-            self.assertEqual(int.from_bytes(frames[i+1][4:6],'big'),1)
+            self.assertEqual(int.from_bytes(frames[i+1][4:6],'big'),2 if (address,value)==(0x0D11,0) else 1)
 
     async def test_cleanup_bad_or_failed_readback_never_advances_sequence(self):
         sequence=[(0x0D08,0),(0x0307,0),(0x0D11,1),(0x0D12,507),(0x0D12,511),(0x0D11,0)]
@@ -244,10 +248,10 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
                         await original_write(address,value)
                         last=(address,value)
                     async def read(address,count):
-                        if last==target and address==target[0] and count==1:
+                        if last==target and address==target[0] and count in (1,2):
                             if timeout:
                                 raise TimeoutError('readback lost')
-                            return [target[1]^1]
+                            return [target[1]^1]+([511] if count==2 else [])
                         return await original_read(address,count)
                     with patch.object(self.driver.wire,'write_register',side_effect=write),patch.object(self.driver,'_read_words',side_effect=read):
                         with self.assertRaises((LabError,TimeoutError)):
@@ -290,7 +294,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r['completion_confirmed'] is False for r in events))
 
     async def test_di3_stuck_times_out_without_advancing_and_retries_stop(self):
-        self.config.stop_timeout_s=.04
+        self.config.di_wait_timeout_s=.04
         for stuck_given in (507,511):
             self.driver.home_enable_owned=True
             await self.driver.wire.write_register(0x0307,1)
@@ -317,7 +321,7 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.ctrl.pending_stop)
 
     async def test_di3_read_hang_is_bounded_and_withdraws_force_di(self):
-        self.config.stop_timeout_s=.03
+        self.config.di_wait_timeout_s=.03
         self.driver.home_enable_owned=True
         original=self.driver._read_words
         async def hang(address,count):
@@ -350,10 +354,12 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_already_matching_di3_has_no_settling_sleep(self):
         self.driver.home_enable_owned=True
-        # Transport yields with sleep(0); positive sleeps would be fixed delays.
+        # DI matching adds no sleep; only the position sampling interval remains.
+        control_task=asyncio.current_task()
         sleep=asyncio.sleep
         async def checked(delay,*args,**kwargs):
-            self.assertEqual(delay,0)
+            if asyncio.current_task() is control_task:
+                self.assertIn(delay,(0,.06))
             return await sleep(delay,*args,**kwargs)
         with patch('lab.driver.asyncio.sleep',side_effect=checked):
             await self.driver.release_home_enable()
@@ -400,8 +406,8 @@ class HomePhysicalSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.driver.jog_context=True
         self.ctrl.sample={'alarm_code':0x601}
         self.ctrl._stop_intent()
-        sample={'alarm_code':0x601,'speed_rpm':20,'position_feedback':100}
-        with patch.object(self.ctrl,'observe',return_value=sample):
+        samples=[dict(alarm_code=0x601,speed_rpm=20,position_feedback=p) for p in (100,200,300)]
+        with patch.object(self.ctrl,'_observe_stop_feedback',side_effect=samples):
             self.assertFalse(await self.ctrl._confirm_stop())
         self.assertTrue(self.ctrl.pending_stop)
         self.assertFalse(any(a in (0x0D11,0x0D12) for a,v in self.writes()))

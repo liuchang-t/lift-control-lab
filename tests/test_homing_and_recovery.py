@@ -389,30 +389,27 @@ class HomingRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_incomplete_home_evidence_only_reports_without_cleanup(self):
+    async def test_current_home_completion_uses_drive_flag_not_host_di_trajectory(self):
         for task in self.ctrl._tasks:
             task.cancel()
         await asyncio.gather(*self.ctrl._tasks,return_exceptions=True)
         data=await self.ctrl.driver.sample()
-        data.update(home_attained=True,speed_rpm=0,di3_logic=1,di3_function=1,
-                    di_monitor=63,lower_limit=False,upper_limit=False)
+        data.update(home_attained=True,speed_rpm=20,di3_logic=1,di3_function=1,
+                    di_monitor=63,lower_limit=False,upper_limit=False,
+                    position_feedback=self.cfg.home_reference_pulse+self.cfg.pulse(1))
         self.ctrl.mode='home';self.ctrl.state='HOMING'
+        self.ctrl.home_connection=self.sim.epoch
         self.ctrl.started=time.monotonic()
         self.ctrl.home_seen_incomplete=True
-        self.ctrl.home_seen_lower=False
-        self.ctrl.home_seen_release=False
-        self.svc.trace.clear()
+        self.ctrl.home_seen_lower=self.ctrl.home_seen_release=False
         await self.ctrl._monitor_home(data)
-        self.assertIn('负限位触发和释放',self.ctrl.home_notice)
-        self.ctrl.home_seen_lower=self.ctrl.home_seen_release=True
-        data['position_feedback']=self.cfg.home_reference_pulse+self.cfg.pulse(1)
-        await self.ctrl._monitor_home(data)
-        self.assertIn('原点偏移不符',self.ctrl.home_notice)
-        self.assertFalse(self.ctrl.pending_stop)
-        self.assertFalse(self.ctrl.trusted)
+        self.assertTrue(self.ctrl.pending_stop)
+        self.assertTrue(self.ctrl.trusted)
         self.assertFalse(self.ctrl.fault)
+        self.assertEqual(self.ctrl.home_status,'complete')
         self.assertEqual(self.writes(),[])
         self.ctrl.mode=None
+        self.ctrl.pending_stop=False
 
 if __name__=='__main__':
     unittest.main()

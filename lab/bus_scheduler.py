@@ -3,6 +3,7 @@ import asyncio
 import contextvars
 
 # Default reads use 20; dedicated stop feedback uses 12.
+DIAGNOSTIC_PRIORITY = 40
 bus_priority = contextvars.ContextVar("bus_priority", default=20)
 from contextlib import asynccontextmanager
 
@@ -48,6 +49,8 @@ class BusScheduler:
             count=int.from_bytes(request[4:6],'big')
             if function in (6,16):
                 return 5
+            if function == 3 and bus_priority.get() == DIAGNOSTIC_PRIORITY:
+                return DIAGNOSTIC_PRIORITY
             if function==3 and any(address<=critical<address+count for critical in (0x0B03,0x0D11,0x0D12,0x0307)):
                 return 10
         return bus_priority.get()

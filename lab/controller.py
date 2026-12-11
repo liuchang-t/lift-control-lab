@@ -11,6 +11,7 @@ from .alarms import blocked, describe, home_blocked
 from .driver import ParameterChanged, StopNotSettled
 from .standstill import position_stable, position_span
 from .bus_scheduler import bus_priority
+from .diagnostics import Diagnostics
 
 
 class MotionCancelled(LabError):
@@ -23,6 +24,7 @@ DIRECT_ACTIONS = {'reset_fault', 'servo_p03_enable', 'servo_p03_disable'}
 class Controller:
     def __init__(self, config, driver, trace):
         self.config, self.driver, self.trace = config, driver, trace
+        self.diagnostics = Diagnostics(self)
         self.store = CalibrationStore(config.state_file)
         self.speed_store = SpeedStore(config)
         self.storage_error = ''
@@ -1030,6 +1032,8 @@ class Controller:
 
     async def command(self, command):
         action=command.get('action')
+        if action != 'heartbeat':
+            self.diagnostics.interrupt()
         if action=='reset_estop':
             return await self.reset_estop()
         if action in ('servo_p03_enable','servo_p03_disable'):
@@ -1199,6 +1203,7 @@ class Controller:
         stalled=self._stalled(data,now)
         reversal_budget=self.driver.parameters.get('home_speed',0)/max(1,self.driver.parameters.get('home_acceleration',1))+self.config.stall_s
         if not data['home_attained'] and stalled and now-self.last_motion>max(self.config.stall_s,reversal_budget):
+            self.diagnostics.on_no_motion(data)
             self.home_notice='回零指令已应答，未检测到运动；请观察机构与负限位'
         if now-self.started>self.config.home_timeout_s:
             self.home_notice='回零已超过控制台观察时间，尚未确认完成；请观察驱动器状态'
@@ -1239,6 +1244,8 @@ class Controller:
             if no_motion!=self.jog_no_motion:
                 self.trace.add('jog_motion_observation',motion_detected=not no_motion)
             self.jog_no_motion=no_motion
+            if no_motion:
+                self.diagnostics.on_no_motion(data)
             return
         height=self.config.cm(data['position_feedback']-self.zero)
         lower,upper=self.config.soft_lower_cm,self.config.soft_upper_cm
@@ -1256,6 +1263,8 @@ class Controller:
             in_target=abs(height-self.target_cm)<=self.config.pp_tolerance_cm
             reached=bool(data['status_word'] & 1)
             self.pp_no_motion=self._stalled(data,time.monotonic()) and not in_target
+            if self.pp_no_motion:
+                self.diagnostics.on_no_motion(data)
             if in_target:
                 self.position_status='settling'
                 self.position_detail='驱动到位，准备失能收尾' if reached else '已进入目标范围，等待驱动到位信号'
@@ -1438,3 +1447,5 @@ class Controller:
                 task.cancel()
             await asyncio.gather(*self._tasks,return_exceptions=True)
             await self.driver.transport.shutdown()
+            if self.diagnostics.task:
+                await asyncio.gather(self.diagnostics.task, return_exceptions=True)

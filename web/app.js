@@ -34,11 +34,34 @@ function ask(title,text){
 }
 function settleConfirmation(value){$('confirmPanel').hidden=true;if(confirmResolve){confirmResolve(value);confirmResolve=null;}}
 click('confirmYes',()=>settleConfirmation(true));click('confirmNo',()=>settleConfirmation(false));
+let pendingMotion=null, motionReply=null;
+function motionBusy(d){
+  return !!d?.pending_stop||!!d?.home_exit_pending||!!d?.estop_cleanup?.pending||
+    ['STARTING','MOVING','HOMING','STOPPING'].includes(d?.state);
+}
+async function startMotion(body){
+  if(pendingMotion||motionBusy(motionReply??live.details))throw new Error('正在运动或收尾');
+  return motionRequest(body);
+}
+async function motionRequest(body,keepalive=false){
+  const request={};
+  pendingMotion=request;
+  const response=control(body,keepalive);
+  applyConnectionState();
+  try{
+    const result=await response;
+    if(pendingMotion===request)motionReply=result.status?.details??result.payload?.state??null;
+    return result;
+  }finally{
+    if(pendingMotion===request)pendingMotion=null;
+    applyConnectionState();
+  }
+}
 const holds=new Set();
 function browserTiming(event){return {event,epoch_ms:Date.now(),performance_ms:performance.now(),time_origin_ms:performance.timeOrigin};}
-function bindHold(button,action){
+function bindHold(button,action,start=control,stop=control){
   let intent=null,timer=null;
-  const release=async(event,send=true)=>{if(!intent)return;const eventTiming=browserTiming(event?.type||'release');const token=intent;intent=null;clearInterval(timer);button.classList.remove('held');if(send===false)return;try{await control({action:'stop',intent_id:token,client_timing:{event:eventTiming}},true);}catch(e){if(!e.noticeStale)notify(e.message);}};
+  const release=async(event,send=true)=>{if(!intent)return;const eventTiming=browserTiming(event?.type||'release');const token=intent;intent=null;clearInterval(timer);button.classList.remove('held');if(send===false)return;try{await stop({action:'stop',intent_id:token,client_timing:{event:eventTiming}},true);}catch(e){if(!e.noticeStale)notify(e.message);}};
   holds.add(release);
   button.addEventListener('pointerdown',async event=>{
     if(event.button!==0||intent||button.disabled||!connection.connected)return;const eventTiming=browserTiming('pointerdown');event.preventDefault();button.setPointerCapture(event.pointerId);
@@ -58,7 +81,7 @@ function bindHold(button,action){
       finally{clearTimeout(requestTimeout);heartbeatBusy=false;}
     };
     try{
-      await control({action,intent_id:token,client_timing:{event:eventTiming}});
+      await start({action,intent_id:token,client_timing:{event:eventTiming}});
       if(intent===token){timer=setInterval(heartbeat,300);heartbeat();}
       else control({action:'stop',intent_id:token},true).catch(e=>{if(!e.noticeStale)notify(e.message);});
     }catch(e){if(intent===token){await release();if(!e.noticeStale)notify(e.message);refreshReadiness();}}
@@ -70,7 +93,7 @@ click('servoEnable',async()=>{await control({action:'servo_enable'});notify('使
 click('servoDisable',async()=>{await control({action:'servo_disable'});notify('停止及失能命令已应答。');});
 window.addEventListener('blur',releaseAll);window.addEventListener('pagehide',releaseAll);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseAll();});
-document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog));
+document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog,startMotion,motionRequest));
 click('arm',async()=>{const r=await api('/api/reread',{});notify(r.cached?r.notice:r.failures?.length?r.failures.join('；'):'读取完成');});
 click('stop',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'全局停止已发送并确认静止。':'停止请求已处理，请核对实际反馈。');});
 let softwareEstopLocked=false;
@@ -80,7 +103,7 @@ click('estop',async()=>{
   await control({action:unlock?'reset_estop':'estop'});
   notify(unlock?'软件急停已解锁，不自动恢复运动。':'软件急停已锁定。再次点击此按钮解锁。');
 });
-click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;await control({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
+click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;if($('home').disabled)return;await startMotion({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
 function operatorMessage(result){
   const d=result.status?.details||result.payload?.state||{},r=d.operator_result;
   if(!r)return '命令已处理';
@@ -95,16 +118,35 @@ click('servoP03Enable',async()=>{releaseAll(false);notify(operatorMessage(await 
 click('servoP03Disable',async()=>{releaseAll(false);notify(operatorMessage(await control({action:'servo_p03_disable'})));});
 function inputNumber(id){const text=String($(id).value).trim();if(!text||!Number.isFinite(Number(text)))throw new Error('请输入有效数值');return Number(text);}
 function targetCommand(){const target=inputNumber('target');return baseline()?{action:'goto',height:target/config.travel_cm*100}:{action:'goto',target_cm:target};}
-click('goto',()=>control(targetCommand()));
+click('goto',()=>startMotion(targetCommand()));
 click('stopPosition',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'定位停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'定位停止已确认。':'定位停止请求已提交。');});
-document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',async()=>{try{await control({action:b.dataset.action});await refreshReadiness();}catch(e){if(!e.noticeStale)notify(e.message);refreshReadiness();}}));
+document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',async()=>{try{
+  const action=b.dataset.action;
+  const key=action==='min'?'soft_lower_cm':'soft_upper_cm';
+  const cm=live.details?.[key]??config[key];
+  if(!baseline()&&Number.isFinite(cm))$('target').value=cm;
+  await startMotion({action});
+  await refreshReadiness();
+}catch(e){if(!e.noticeStale)notify(e.message);refreshReadiness();}}));
 async function saveSpeed(mode){if(baseline())throw new Error('冻结基线不支持独立速度设置');const result=await control({action:'set_speed',mode,speed_cm_s:inputNumber(mode+'Speed')});editingSpeed[mode]=false;notify(mode.toUpperCase()+' 速度已保存。');return result;}
 for(const mode of ['pp','pv'])$(mode+'Speed').addEventListener('input',()=>editingSpeed[mode]=true);
 click('savePpSpeed',()=>saveSpeed('pp'));click('savePvSpeed',()=>saveSpeed('pv'));
 click('saveLegacySpeed',()=>control({action:'set_speed',speed:inputNumber('legacySpeed')}));
 click('legacyZero',async()=>{if(await ask('基线设零','仅模拟：将当前反馈记为软件零点，不执行回零。'))await control({action:'set_retracted_zero',confirm_retracted:true});});
 $('target').addEventListener('focus',()=>draggingTarget=true);$('target').addEventListener('blur',()=>draggingTarget=false);
-const configKeys=['travel_cm','base_cm','soft_lower_cm','soft_upper_cm','min_pp_speed','max_pp_speed','pp_tolerance_cm','pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2','min_pv_speed','max_pv_speed','deadman_s','poll_s','startup_grace_s','stall_s','verified_deceleration_cm_s2','control_latency_s','limit_margin_cm','home_timeout_s'];
+const configKeys=['travel_cm','base_cm','soft_lower_cm','soft_upper_cm','pp_tolerance_cm','pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2','min_pv_speed','max_pv_speed','deadman_s','poll_s','startup_grace_s','stall_s','verified_deceleration_cm_s2','control_latency_s','limit_margin_cm','home_timeout_s'];
+const ppLimitKeys=['min_pp_speed_cm_s','max_pp_speed_cm_s'];
+function ppLimitValues(){
+  const limits={};
+  for(const key of ppLimitKeys){
+    if(config.pp_limits?.[key]==null)continue;
+    const value=Number($(key).value);
+    if(!Number.isFinite(value)||value<=0)throw new Error('PP速度上下限必须为正数');
+    if(value!==Number($(key).dataset.initial))limits[key]=value;
+  }
+  if(Number($(ppLimitKeys[0]).value)>Number($(ppLimitKeys[1]).value))throw new Error('PP最低速度不能高于最高速度');
+  return limits;
+}
 const ppParameterKeys=['pp_acceleration_cm_s2','pp_deceleration_cm_s2','pp_emergency_deceleration_cm_s2'];
 async function savePpParameters(){const values=Object.fromEntries(ppParameterKeys.map(k=>{const raw=$(k).value.trim(),value=raw===''?null:Number(raw);if(value!==null&&(!Number.isFinite(value)||value<=0))throw new Error('加减速度必须大于0，留空则沿用驱动值。');return[k,value];}));showConfig(await api('/api/config',values));notify('PP 加减速度已保存，下次定位生效。');}
 click('savePpParameters',savePpParameters);
@@ -114,9 +156,15 @@ const homeParameterKeys=['home_speed_cm_s','home_creep_speed_cm_s','home_acceler
 const editedHomeParameters=new Set(),homeParameterInitial={};
 for(const k of homeParameterKeys)$(k).addEventListener('input',()=>editedHomeParameters.add(k));
 function homeParameterValues(){return Object.fromEntries(homeParameterKeys.filter(k=>editedHomeParameters.has(k)).map(k=>{const raw=$(k).value.trim(),value=raw===''?null:Number(raw);if(value!==null&&(!Number.isFinite(value)||value<=0))throw new Error('回零速度及加减速度必须大于0，留空则沿用驱动值。');return[k,value];}).filter(([k,value])=>value!==homeParameterInitial[k]));}
-function showConfig(value){config=value;for(const k of stopTimingKeys)$(k).value=config[k]??'';if(config.cm_per_rev&&config.pulses_per_rev)$('stop_position_span').dataset.tip='窗口最大位置减最小位置；当前设置约 '+(config.stop_position_span*config.cm_per_rev/config.pulses_per_rev).toPrecision(4)+' cm。';editedHomeParameters.clear();for(const k of homeParameterKeys){const display=config.home_display?.[k]??null;$(k).value=display??'';homeParameterInitial[k]=display;}for(const k of ppParameterKeys)$(k).value=config[k]??'';if(!editingMechanical&&config.cm_per_rev!==undefined)$('mechanicalCm').value=config.cm_per_rev;$('target').min=config.soft_lower_cm??0;$('target').max=config.soft_upper_cm??config.travel_cm;$('config').value=JSON.stringify(Object.fromEntries(configKeys.filter(k=>config[k]!==undefined).map(k=>[k,config[k]])),null,2);}
+function showConfig(value){config=value;
+  for(const key of ppLimitKeys){
+    const bound=config.pp_limits?.[key];
+    $(key).value=bound==null?'':Number(bound.toPrecision(12));
+    $(key).dataset.initial=$(key).value;
+  }
+  for(const k of stopTimingKeys)$(k).value=config[k]??'';if(config.cm_per_rev&&config.pulses_per_rev)$('stop_position_span').dataset.tip='窗口最大位置减最小位置；当前设置约 '+(config.stop_position_span*config.cm_per_rev/config.pulses_per_rev).toPrecision(4)+' cm。';editedHomeParameters.clear();for(const k of homeParameterKeys){const display=config.home_display?.[k]??null;$(k).value=display??'';homeParameterInitial[k]=display;}for(const k of ppParameterKeys)$(k).value=config[k]??'';if(!editingMechanical&&config.cm_per_rev!==undefined)$('mechanicalCm').value=config.cm_per_rev;$('target').min=config.soft_lower_cm??0;$('target').max=config.soft_upper_cm??config.travel_cm;$('config').value=JSON.stringify(Object.fromEntries(configKeys.filter(k=>config[k]!==undefined).map(k=>[k,config[k]])),null,2);}
 click('openConfig',()=>$('configPanel').hidden=false);click('closeConfig',()=>$('configPanel').hidden=true);
-click('saveConfig',async()=>{showConfig(await api('/api/config',{...JSON.parse($('config').value),...homeParameterValues(),...stopTimingValues()}));$('configPanel').hidden=true;notify('配置已保存。');});
+click('saveConfig',async()=>{showConfig(await api('/api/config',{...JSON.parse($('config').value),...homeParameterValues(),...ppLimitValues(),...stopTimingValues()}));$('configPanel').hidden=true;notify('配置已保存。');});
 function ageSeconds(value){return value===null||value===undefined?'—':Math.max(0,Math.floor(Number(value)))+' 秒';}
 function number(value,unit='',digits=2){return value===null||value===undefined?'—':Number(value).toFixed(digits)+(unit?' '+unit:'');}
 function renderSpeeds(d){for(const mode of ['pp','pv']){const speed=d.speeds?.[mode];if(!speed){$(mode+'SpeedInfo').textContent='等待读取';continue;}if(!editingSpeed[mode])$(mode+'Speed').value=Number(Number(speed.requested_cm_s).toPrecision(12));$(mode+'Speed').max=speed.max_cm_s;$(mode+'SpeedInfo').textContent=`非零 ${number(speed.min_cm_s,'',3)}–${number(speed.max_cm_s,'',3)} · 比例 ${number(speed.ratio)}`;$(mode+'SpeedInfo').dataset.tip=`已保存 ${number(speed.requested_cm_s,'cm/s',3)}；${number(speed.pr_s,'Pr/s')}；${number(speed.rpm,'rpm')}。速度以cm/s独立保存，0表示不启动。`;}}
@@ -132,7 +180,7 @@ function renderPositioning(value){
 function render(value){
   // Device status and connection arrive in the same SSE snapshot; render them together.
   if(value.connection)renderConnection(value.connection);
-  live=value.status;const d=live.details||{},check=d.eeprom_check;  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
+  motionReply=null;live=value.status;const d=live.details||{},check=d.eeprom_check;  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
   $('max').dataset.tip=`展开至设定高度 ${number(d.soft_upper_cm??config.soft_upper_cm,'cm')}。`;
   reconcileNotice();
   $('eeprom').textContent=check?`P0C-13 ${check.value??'未知'}${check.status==='warning'?' · 待检查':''}`:'冻结基线不提供 P0C-13 检查';$('eeprom').dataset.status=check?.status||'unknown';$('eeprom').dataset.tip=check?.message||'基线仅模拟';
@@ -147,7 +195,7 @@ function render(value){
   $('sensors').textContent=`上限 ${d.upper_limit===undefined?'未知':d.upper_limit?'触发':'正常'} / 下限 ${d.lower_limit===undefined?'未知':d.lower_limit?'触发':'正常'} · 负载原码 ${d.load_signed??'—'} · ${ageSeconds(d.observed_age_s)}前`;
   $('limitsInfo').textContent=`软件范围 ${number(d.soft_lower_cm??config.soft_lower_cm)}–${number(d.soft_upper_cm??config.soft_upper_cm)} cm`;
   $('fault').textContent=(d.faults||[]).join('；');
-  $('home').disabled=baseline()||!!d.software_estop_locked||!!d.estop_active||!live.online||!!d.pending_stop||['MOVING','HOMING','STARTING'].includes(d.state);
+
   $('independentSpeeds').hidden=baseline();$('legacySpeedSettings').hidden=!baseline();if(!baseline())renderSpeeds(d);renderAlarm(d);
   // Keep a newly edited PP target independent of asynchronous status updates.
   if(baseline()&&!draggingTarget&&d.target_cm!=null)$('target').value=Number(d.target_cm).toFixed(3);
@@ -197,7 +245,15 @@ function renderReadiness(value){
 renderReadiness.rejectionAt=0;
 let readingReadiness=false;
 async function refreshReadiness(){if(readingReadiness)return;readingReadiness=true;try{renderReadiness(await api('/api/readiness'));}catch(e){$('guideSummary').textContent='操作条件暂不可用';$('guideSteps').textContent=e.message;}finally{readingReadiness=false;}}
-function renderRegisters(value){registers=(value.registers||[]).slice().sort((a,b)=>Number(a.address??a.address_hex)-Number(b.address??b.address_hex));$('registerNotice').hidden=true;filterRegisters();}
+function showDiagnostic(d){
+  if(!d?.id)return;
+  const label=d.reason==='manual'?'手动快照':'启动无运动快照';
+  const state={collecting:'采集中',complete:'已保存',partial:'部分保存',error:'保存失败'}[d.status];
+  const el=$('diagnosticResult');
+  el.textContent=label+' '+state+' '+d.id.slice(9,15).replace(/(..)(..)(..)/,'$1:$2:$3');
+  el.dataset.tip=d.file||d.error||label;
+}
+function renderRegisters(value){showDiagnostic(value.diagnostic);registers=(value.registers||[]).slice().sort((a,b)=>Number(a.address??a.address_hex)-Number(b.address??b.address_hex));$('registerNotice').hidden=true;filterRegisters();}
 function filterRegisters(){
   const filter=$('registerFilter').value.trim().toLowerCase(),visible=registers.filter(r=>r.visible!==false).filter(r=>[r.parameter,r.name,r.address_hex,r.polling_label].join(' ').toLowerCase().includes(filter));
   $('registerRows').replaceChildren();
@@ -233,6 +289,7 @@ click('saveMechanical',async()=>{
   notify('控制台比例已保存，仍待实机核实；驱动器电子齿轮和PP/PV期望cm/s未修改。可继续基础点动；定位需要已建立的位置参考。');
 });
 $('registerFilter').addEventListener('input',filterRegisters);
+click('captureDiagnostics',async()=>{showDiagnostic(await api('/api/diagnostics',{}));});
 click('refreshRegisters',async()=>{notify('正在读取寄存器…');const result=await api('/api/registers/refresh',{});renderRegisters(result);const failures=(result.errors||[]).map(e=>`${e.address_hex}: ${e.error}`).join('；');notify(`${result.notice||`已读回 ${result.refreshed_count??0} / ${result.requested_count??0} 项`}${failures?'；'+failures:''}`);});
 function modbusCrc(bytes){
   let crc=0xFFFF;
@@ -339,14 +396,23 @@ function applyConnectionState(){
   $('servoEnable').disabled=directButtonDisabled();
   $('servoDisable').disabled=directButtonDisabled();
   for(const id of ['arm','goto','min','max','savePpSpeed','savePvSpeed','saveLegacySpeed','legacyZero'])$(id).disabled=disabled;
+  $('captureDiagnostics').disabled=disabled||baseline();
   $('refreshRegisters').disabled=!active||transition;
   for(const id of ['sendFrame','confirmFrame'])$(id).disabled=!active||transition;
-  document.querySelectorAll('[data-jog]').forEach(b=>b.disabled=disabled||!!live.details?.software_estop_locked||!!live.details?.estop_active||!!live.details?.pending_stop);
-  if(!baseline()){
-    const d=live.details||{};
-    const positioningDisabled=disabled||!!d.software_estop_locked||!!d.estop_active||!live.online||!d.position_trusted||!!d.pending_stop||!!readiness?.manual||['HOMING','STARTING','STOPPING'].includes(d.state);
-    for(const id of ['goto','min','max'])$(id).disabled=positioningDisabled;
-  }
+  const d=live.details||{};
+  if(!active){pendingMotion=null;motionReply=null;}
+  const busy=active&&(!!pendingMotion||motionBusy(motionReply??d));
+  const blocked=disabled||!!d.software_estop_locked||!!d.estop_active||busy;
+  // Never disable the captured pointer. Its release owns the JOG stop request.
+  document.querySelectorAll('[data-jog]').forEach(b=>{
+    b.disabled=!b.classList.contains('held')&&blocked;
+  });
+  $('home').disabled=baseline()||blocked||!live.online;
+  const positioningDisabled=blocked||(!baseline()&&(!live.online||!d.position_trusted||!!readiness?.manual));
+  for(const id of ['goto','min','max'])$(id).disabled=positioningDisabled;
+  for(const id of ['target','ppSpeed','pvSpeed','legacySpeed','savePpParameters','saveConfig','config',
+                   ...ppParameterKeys,...ppLimitKeys,...homeParameterKeys])$(id).disabled=busy;
+  for(const id of ['savePpSpeed','savePvSpeed','saveLegacySpeed'])$(id).disabled=disabled||busy;
   // Stops stay available while a disconnect request is waiting for hardware confirmation.
   $('stop').disabled=!active;$('estop').disabled=!active;$('stopPosition').disabled=!active;
   if(disabled){$('home').disabled=true;$('endManual').disabled=true;}

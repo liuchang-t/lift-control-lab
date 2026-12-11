@@ -10,6 +10,7 @@ from pathlib import Path
 from .units import Units, finite, integer
 
 ROOT = Path(__file__).resolve().parents[1]
+PP_LIMIT_FIELDS = {'min_pp_speed_cm_s':'min_pp_speed','max_pp_speed_cm_s':'max_pp_speed'}
 HOME_DISPLAY_FIELDS = {
     'home_speed_cm_s':'home_speed',
     'home_creep_speed_cm_s':'home_creep_speed',
@@ -187,8 +188,11 @@ class Config:
         if value==0:
             return 0
         minimum,maximum=getattr(self,'min_'+mode+'_speed'),getattr(self,'max_'+mode+'_speed')
-        if not self.cm(minimum) <= value <= self.cm(maximum):
+        if value<0 or value>self.cm(2147483648):
+            raise ValueError('速度超出指令范围')
+        if mode=='pv' and not self.cm(minimum)<=value<=self.cm(maximum):
             raise ValueError(mode+' 速度不在该模式上下限内')
+        # PP bounds and requests must round to the same command unit at an endpoint.
         result=self.pulse(value)
         if not minimum <= result <= maximum:
             raise ValueError('取整后速度越界')
@@ -216,6 +220,7 @@ class Config:
     def public(self, include_display=False):
         result={k: v for k, v in asdict(self).items() if k not in {"bridge_token","mqtt_password"}}
         if include_display:
+            result['pp_limits']={key:self.cm(getattr(self,stored)) for key,stored in PP_LIMIT_FIELDS.items()}
             result['home_display']={
                 display:None if getattr(self,stored) is None else self.cm(getattr(self,stored))
                 for display,stored in HOME_DISPLAY_FIELDS.items()}

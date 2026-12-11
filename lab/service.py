@@ -374,6 +374,8 @@ class Service:
                 return self.manual_status()
             if path=='/api/registers':
                 result=self.register_snapshot()
+                if self.config.implementation=='candidate':
+                    result['diagnostic']=self.controller.diagnostics.latest
                 result['connected']=self.connected
                 if not self.connected:
                     for row in result['registers']:
@@ -424,6 +426,13 @@ class Service:
             if path=='/api/manual/exit':
                 self._require_owner(client)
                 return await self.exit_manual()
+            if path=='/api/diagnostics':
+                if self.config.implementation!='candidate':
+                    raise LabError('当前版本不支持诊断快照',400)
+                ctrl=self.controller
+                if ctrl.startup_preparing or ctrl.pending_stop or ctrl.driver.disable_hold_active or ctrl._sequence.locked():
+                    raise LabError('控制流程进行中，稍后再采集',409)
+                return await asyncio.shield(ctrl.diagnostics.capture())
             if path=='/api/registers/refresh':
                 return await self.refresh_registers()
             if path in ('/api/arm','/api/reread'):
@@ -667,20 +676,29 @@ class Service:
                     notice='仅发送所编辑报文；应答不代表运动完成，报警/限位仅观测，不自动插入控制指令' if parsed['write'] else '读取完成')
 
     async def update_config(self,body):
-        from .model import HOME_DISPLAY_FIELDS
+        from .model import HOME_DISPLAY_FIELDS, PP_LIMIT_FIELDS
+        fields={**HOME_DISPLAY_FIELDS,**PP_LIMIT_FIELDS}
         body=dict(body)
-        for display,stored in HOME_DISPLAY_FIELDS.items():
+        for display,stored in fields.items():
             if display in body and stored in body:
-                raise LabError('同一回零参数不能同时提交厘米单位与指令单位：'+display,400)
+                raise LabError('同一参数不能同时提交厘米单位与指令单位：'+display,400)
         # Keep the persisted schema in command units. Conversion is performed
         # only for explicitly edited display fields, using the candidate scale.
-        display_input={key:body.pop(key) for key in HOME_DISPLAY_FIELDS if key in body}
+        display_input={key:body.pop(key) for key in fields if key in body}
         if display_input:
             conversion=Config(**{**asdict(self.config),**{key:body[key] for key in ('cm_per_rev','pulses_per_rev') if key in body}})
             try:
                 conversion.validate()
                 for key,value in display_input.items():
-                    body[HOME_DISPLAY_FIELDS[key]]=conversion.home_display_input(value)
+                    if key in PP_LIMIT_FIELDS:
+                        if float(value)>conversion.cm(2147483648) or float(value)<=0:
+                            raise ValueError('PP速度上下限超出指令范围')
+                        limit=conversion.pulse(value)
+                        if not 1<=limit<=2147483647:
+                            raise ValueError('PP速度上下限换算后须为1～2147483647指令单位/s')
+                        body[fields[key]]=limit
+                    else:
+                        body[fields[key]]=conversion.home_display_input(value)
             except (ValueError,TypeError,ZeroDivisionError) as exc:
                 raise LabError(str(exc),400) from exc
         # Connection changes have a separate explicit stop/disconnect/connect lifecycle.

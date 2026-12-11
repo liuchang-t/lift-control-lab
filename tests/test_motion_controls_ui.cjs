@@ -33,7 +33,7 @@ function render(state,other={}){
 function locked(except){
   for(const k of ['up','down','home','min','max','goto','target','ppSpeed','pvSpeed','savePpParameters','saveConfig'])
     assert.equal(get(k).disabled,k!==except,k);
-  for(const k of ['stop','stopPosition','estop','resetFault','servoEnable','servoDisable','servoP03Enable','servoP03Disable','sendFrame'])
+  for(const k of ['stop','stopPosition','estop','resetFault','servoEnable','servoDisable','sendFrame'])
     assert.equal(get(k).disabled,false,k);
 }
 const press=k=>get(k).events.pointerdown({button:0,pointerId:1,preventDefault(){}});

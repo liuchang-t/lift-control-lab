@@ -89,8 +89,8 @@ function bindHold(button,action,start=control,stop=control){
   ['pointerup','pointercancel','lostpointercapture'].forEach(name=>button.addEventListener(name,release));
 }
 function releaseAll(send=true){return Promise.all([...holds].map(fn=>fn(null,send)));}
-click('servoEnable',async()=>{await control({action:'servo_enable'});notify('使能命令已应答，未启动运动。');});
-click('servoDisable',async()=>{await control({action:'servo_disable'});notify('停止及失能命令已应答。');});
+click('servoEnable',async()=>{await control({action:'servo_enable'});notify('使能给定已读回，强制DI开启。');});
+click('servoDisable',async()=>{await control({action:'servo_disable'});notify('失能给定已读回，强制DI已退出。');});
 window.addEventListener('blur',releaseAll);window.addEventListener('pagehide',releaseAll);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseAll();});
 document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog,startMotion,motionRequest));
@@ -114,8 +114,6 @@ function operatorMessage(result){
   return `P03-07=${r.value} 已应答；读回 ${r.read_value}`;
 }
 click('resetFault',async()=>{releaseAll(false);notify(operatorMessage(await control({action:'reset_fault'})));});
-click('servoP03Enable',async()=>{releaseAll(false);notify(operatorMessage(await control({action:'servo_p03_enable'})));});
-click('servoP03Disable',async()=>{releaseAll(false);notify(operatorMessage(await control({action:'servo_p03_disable'})));});
 function inputNumber(id){const text=String($(id).value).trim();if(!text||!Number.isFinite(Number(text)))throw new Error('请输入有效数值');return Number(text);}
 function targetCommand(){const target=inputNumber('target');return baseline()?{action:'goto',height:target/config.travel_cm*100}:{action:'goto',target_cm:target};}
 click('goto',()=>startMotion(targetCommand()));
@@ -201,7 +199,7 @@ function render(value){
   if(baseline()&&!draggingTarget&&d.target_cm!=null)$('target').value=Number(d.target_cm).toFixed(3);
   renderPositioning(d.positioning);
   renderConversion(d.unit_verification);
-  renderForceInputs(d.force_inputs);
+  renderForceInputs(d.force_inputs,d,live.online);
   renderEstop(d);
   applyConnectionState();
 }
@@ -222,7 +220,12 @@ function renderEstop(d){
   $('estopError').textContent=[cleanup.error,recovery.error].filter(Boolean).join('；');
 
 }
-function renderForceInputs(value){
+function renderForceInputs(value,d={},online=false){
+  const valid=connection.connected&&online;
+  const polarity=valid?d.di3_logic:null;
+  const label=({0:'低电平有效',1:'高电平有效'})[polarity];
+  $('forcePolarity').textContent='P03-07 · DI3极性 '+(polarity??'—')+(label?'（'+label+'）':'');
+  $('forceLoad').textContent='P0B-02 · 负载原码 '+(valid?(d.load_signed??'—'):'—');
   const v=value||{},fresh=connection.connected&&v.fresh,req=v.requested||{};
   for(const [suffix,address,key] of [['17','3345','selection'],['18','3346','given']]){
     $('force'+suffix+'Requested').textContent=connection.connected?(req[address]??'—'):'—';
@@ -416,7 +419,7 @@ function applyConnectionState(){
   // Stops stay available while a disconnect request is waiting for hardware confirmation.
   $('stop').disabled=!active;$('estop').disabled=!active;$('stopPosition').disabled=!active;
   if(disabled){$('home').disabled=true;$('endManual').disabled=true;}
-  for(const id of ['resetFault','servoP03Enable','servoP03Disable'])$(id).disabled=directButtonDisabled();
+  $('resetFault').disabled=directButtonDisabled();
   if(!active){
     renderPositioning(null);
     renderForceInputs(null);

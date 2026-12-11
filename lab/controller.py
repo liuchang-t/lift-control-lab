@@ -992,6 +992,17 @@ class Controller:
                         break
                 self.stop_confirmation='feedback'
                 self.trace.add('servo_stationary_confirmed',enabled=enabled)
+                if not enabled:
+                    # Manual disable never issues the automatic 507 enable pulse.
+                    self.sample.pop('di3_logic', None)
+                    try:
+                        await self.driver._write_register(0x0307, 0)
+                    except Exception as exc:
+                        checkpoint()
+                        raise LabError('P03-07=0 写入或读回未确认，未执行强制DI切换：'
+                                       + (str(exc) or type(exc).__name__), 503) from exc
+                    checkpoint()
+                    self.sample['di3_logic'] = 0
                 await self.driver.set_force_servo_given(enabled,checkpoint)
                 checkpoint()
                 self.driver.jog_context=False

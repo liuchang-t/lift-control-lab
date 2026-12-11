@@ -48,6 +48,48 @@ class ServoButtonTests(unittest.IsolatedAsyncioTestCase):
         force=next(i for i,x in enumerate(events) if x['kind']=='tx' and bytes.fromhex(x['frame'])[1:6]==bytes([6,13,17,0,1]))
         self.assertLess(confirmed,force)
 
+    async def test_manual_disable_verifies_polarity_even_if_already_zero(self):
+        for initial in (1,0):
+            self.service.trace.clear()
+            self.sim.regs[0x0307]=initial
+            result=await self.ctrl.command({'action':'servo_disable'})
+            self.assertEqual(result['details']['di3_logic'],0)
+            events=list(self.service.trace.items)
+            stable=next(i for i,x in enumerate(events) if x['kind']=='servo_stationary_confirmed')
+            frames=[bytes.fromhex(x['frame'])[1:6] for x in events[stable+1:] if x['kind']=='tx']
+            self.assertEqual(frames[:3], [bytes.fromhex(x) for x in
+                ('06 03 07 00 00','03 03 07 00 01','06 0d 11 00 01')])
+            self.assertEqual([f for f in frames if f[0]!=3], [bytes.fromhex(x) for x in
+                ('06 03 07 00 00','06 0d 11 00 01','06 0d 12 01 ff','06 0d 11 00 00')])
+
+    async def test_failed_polarity_never_enters_force_sequence_or_blocks_reset(self):
+        read=self.ctrl.driver.wire.read_registers
+        for fault in ('mismatch','timeout','write'):
+            self.service.trace.clear()
+            if fault=='write':
+                self.sim.faults['write_failure']=0x0307
+            async def fail(address,count):
+                if address==0x0307:
+                    if fault=='timeout':
+                        raise TimeoutError('read timeout')
+                    return [1]
+                return await read(address,count)
+            with patch.object(self.ctrl.driver.wire,'read_registers',side_effect=fail):
+                with self.assertRaisesRegex(LabError,'P03-07'):
+                    await self.ctrl.command({'action':'servo_disable'})
+            self.assertIn((0x0307,0),self.writes())
+            self.assertFalse(any(a in (0x0D11,0x0D12,0x0D01) for a,v in self.writes()))
+            self.service.trace.clear()
+            await self.ctrl.command({'action':'reset_fault'})
+            self.assertEqual(self.writes(),[(0x0D01,1)])
+
+    async def test_enable_does_not_change_polarity(self):
+        self.sim.regs[0x0307]=1
+        await self.ctrl.command({'action':'servo_enable'})
+        self.assertNotIn(0x0307,[a for a,v in self.writes()])
+        self.assertEqual(self.sim.regs[0x0307],1)
+        self.assertEqual(self.writes()[-2:],[(0x0D11,1),(0x0D12,507)])
+
     async def test_stop_failure_does_not_send_disable(self):
         self.sim.faults['lost_stop']=100
         with self.assertRaises(LabError):

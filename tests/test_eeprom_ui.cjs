@@ -118,7 +118,13 @@ vm.runInContext('connection=connected;renderForceInputs(force)',context);
 assert.equal(get('force18Read').textContent,507);
 assert.match(get('forceDi3').textContent,/1（高电平）/);
 assert.match(get('forceMatch').textContent,/给定与读回一致/);
-assert.match(html,/P03-07 · DI3极性给定/);
+assert.doesNotMatch(html,/id="servoP03/);
+assert.match(html,/P03-07=0并读回确认/);
+vm.runInContext('renderForceInputs(force,{di3_logic:0,load_signed:-7},true)',context);
+assert.match(get('forcePolarity').textContent,/0（低电平有效）/);
+assert.match(get('forceLoad').textContent,/负载原码 -7/);
+vm.runInContext('renderForceInputs(force,{di3_logic:1,load_signed:0},false)',context);
+for(const id of ['forcePolarity','forceLoad'])assert.match(get(id).textContent,/—$/);
 context.force.given=511;vm.runInContext('renderForceInputs(force)',context);
 assert.match(get('forceMatch').textContent,/不同/);
 context.force.fresh=false;vm.runInContext('renderForceInputs(force)',context);
@@ -220,12 +226,11 @@ async function limitWarningReset(){
     await get('resetFault').events.click();
     assert.match(get('rejection').textContent,/报警已清除/);
   }
-  for(const [id,action,value] of [['servoP03Enable','servo_p03_enable',1],['servoP03Disable','servo_p03_disable',0]]){
-    let sent;
-    context.fetch=async(url,options)=>{sent=JSON.parse(options.body);return {ok:true,json:async()=>({status:{details:{operator_result:{action,write_ack:true,read_value:value,value}}}})};};
+  for(const [id,action] of [['servoEnable','servo_enable'],['servoDisable','servo_disable']]){
+    const sent=[];
+    context.fetch=async(url,options)=>{sent.push(JSON.parse(options.body).action);return {ok:true,json:async()=>({})};};
     await get(id).events.click();
-    assert.equal(sent.action,action);
-    assert.match(get('rejection').textContent,new RegExp('P03-07='+value+' 已应答；读回 '+value));
+    assert.deepEqual(sent,[action]);
   }
   context.persistent={status:{details:{operator_result:{action:'reset_fault',write_ack:true,cleared:false,alarm:{text:'Er.601'}}}}};
   assert.match(vm.runInContext('operatorMessage(persistent)',context),/当前报警 Er.601/);
@@ -256,7 +261,7 @@ async function limitWarningReset(){
   assert.match(get('rejection').textContent,/下次定位生效/);
   assert.equal(JSON.parse(get('config').value).pp_deceleration_cm_s2,.4);
   get('pp_acceleration_cm_s2').value='0';await get('savePpParameters').events.click();assert.equal(ppCalls.length,1);assert.match(get('rejection').textContent,/必须大于0/);
-  console.log('Direct buttons UI: reset, P03 readback, force DI availability and normal positioning stop passed.');
+  console.log('Direct buttons UI: reset, unified servo controls, force DI availability and normal positioning stop passed.');
 }
 
 context.warningHint={status:{online:true,implementation:'candidate',details:{state:'MOVING',motion_notice:'命令已应答，未检测到运动（Er.950）',motion_advice:'当前存在Er.950，可能是驱动器内部仍在阻止运动。请先松开点动，再点击“人工故障复位”。',armed:true}}};
@@ -293,7 +298,7 @@ vm.runInContext('renderConnection(connected)',context);
 for(const state of ['FAULT','MOVING','HOMING','DISARMED']){
   context.directState={status:{implementation:'candidate',online:false,details:{state,pending_stop:true,alarm:{code:0xffff,reset_allowed:false}}}};
   vm.runInContext('render(directState)',context);
-  for(const id of ['resetFault','servoP03Enable','servoP03Disable','servoEnable','servoDisable'])assert.equal(get(id).disabled,false,id);
+  for(const id of ['resetFault','servoEnable','servoDisable'])assert.equal(get(id).disabled,false,id);
   assert.equal(get('stopPosition').disabled,false);
 }
 assert.ok(html.includes('复位前先失能'));

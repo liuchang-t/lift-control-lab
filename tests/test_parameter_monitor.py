@@ -143,12 +143,13 @@ class ParameterMonitorTests(unittest.IsolatedAsyncioTestCase):
             self.ctrl.driver.require_monitor_fresh()
         self.assertEqual(self.ctrl.driver.expected_words,expected)
 
-    async def test_before_motion_check_catches_idle_parameter_change(self):
+    async def test_idle_unconfigured_deceleration_is_read_for_new_pp_request(self):
         self.sim.regs[0x101D]+=1
-        with self.assertRaises(LabError):
-            await self.ctrl.command({'action':'goto','target_cm':10})
-        self.assertIsNone(self.sim.motion)
-        self.assertFalse(self.ctrl.armed)
+        current=self.sim.regs[0x101D]
+        await self.ctrl.command({'action':'goto','target_cm':10})
+        self.assertEqual(self.sim.motion,'pp')
+        self.assertEqual(self.ctrl.driver.expected_words[0x101D],current)
+        self.assertTrue(self.ctrl.trusted)
 
     def test_polling_labels_expose_trigger_and_home_semantics(self):
         self.assertEqual(polling_policy(0x0D08)['polling_kind'],'command')

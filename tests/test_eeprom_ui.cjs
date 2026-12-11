@@ -34,7 +34,7 @@ vm.runInContext('renderReadiness(ready)',context);assert.equal(get('guideSummary
 // can_move false. Do not keep an obsolete rejection until the next idle state.
 context.ready.last_rejection=null;context.ready.can_move=false;
 vm.runInContext('renderReadiness(ready)',context);assert.equal(get('rejection').hidden,true);
-vm.runInContext("notify('启动已被停止或新控制意图取消');renderReadiness(ready)",context);assert.equal(get('rejection').hidden,true);
+vm.runInContext("notify('启动已被停止或新控制意图取消','rejection');renderReadiness(ready)",context);assert.equal(get('rejection').hidden,true);
 vm.runInContext("notify('PP 加减速度已保存，下次定位生效。');renderReadiness(ready)",context);assert.match(get('rejection').textContent,/已保存/);
 context.ready.last_rejection={message:'通信失败',at:2};
 vm.runInContext('renderReadiness(ready)',context);assert.match(get('rejection').textContent,/通信失败/);assert.equal(get('rejection').hidden,false);
@@ -194,7 +194,7 @@ assert.doesNotMatch(fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8')
 
 // Cleared limit notices must not remain after fresh feedback, or hide other faults.
 context.limitEvent={status:{online:true,control_mode:'sim',implementation:'candidate',details:{upper_limit:false,lower_limit:true,di4_function:14,di5_function:15,di4_logic:0,di5_logic:0}},lease:{}};
-vm.runInContext("notify('点动已结束：物理限位禁止该方向。请按界面指引处理后再操作。');render(limitEvent)",context);
+vm.runInContext("render(limitEvent);notify('点动已结束：物理限位禁止该方向。请按界面指引处理后再操作。');render(limitEvent)",context);
 assert.equal(get('rejection').hidden,false);
 context.limitEvent.status.online=false;context.limitEvent.status.details.lower_limit=false;
 vm.runInContext('render(limitEvent)',context);assert.equal(get('rejection').hidden,false);

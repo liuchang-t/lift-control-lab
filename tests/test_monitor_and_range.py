@@ -45,9 +45,9 @@ class MonitorAndRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0x0502]['polling_kind'],'on_demand')
 
     async def test_limit_rejection_clears_only_with_fresh_clear_feedback(self):
-        self.s.last_rejection={'message':'物理限位禁止该方向','at':1}
         self.sim.inject('physical_cm',181)
         await self.c.observe()
+        self.s._record_rejection('物理限位禁止该方向','up')
         self.assertIsNotNone(build_readiness(self.s,'test')['last_rejection'])
         self.sim.inject('physical_cm',5)
         await self.c.observe()

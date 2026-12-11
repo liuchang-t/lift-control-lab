@@ -34,6 +34,7 @@ class Service:
         self._task=None
         self.mqtt_status='disabled'
         self.last_rejection=None
+        self._notice_sequence=0
         self.manual_active=None
         self._manual_lock=asyncio.Lock()
         self._connection_lock=asyncio.Lock()
@@ -275,6 +276,33 @@ class Service:
         if self.config.bridge_token and not hmac.compare_digest(provided,self.config.bridge_token):
             raise LabError('Bridge token 不正确',401)
 
+    def _notice_context(self):
+        data=self.controller.snapshot()
+        d=data['details']
+        return (self.connected,self.connection_state,data.get('online'),d.get('state'),
+                d.get('pending_stop'),d.get('software_estop_locked'),d.get('estop_active'),
+                d.get('position_trusted'),d.get('upper_limit'),d.get('lower_limit'),
+                d.get('alarm_raw'),d.get('eeprom_write'),d.get('manual_active'),
+                d.get('unit_verification',{}).get('status'),
+                tuple(sorted(getattr(self.controller,'speeds',{}).items())),
+                self.config.soft_lower_cm,self.config.soft_upper_cm)
+
+    def _record_rejection(self,message,action):
+        if action=='heartbeat':
+            return  # A background keepalive error belongs to its intent, not the current operator banner.
+        sequence=(request_trace_context.get() or {}).get('notice_sequence',self._notice_sequence)
+        if sequence!=self._notice_sequence:
+            return
+        self.last_rejection=dict(message=message,action=action,at=time.time(),context=self._notice_context())
+
+    def current_rejection(self):
+        rejection=self.last_rejection
+        if (rejection and rejection.get('context') is not None and rejection['context']!=self._notice_context()
+                and (not self.connected or self.controller.snapshot().get('online'))):
+            self.trace.add('rejection_retired',message=rejection['message'],reason='current conditions changed')
+            self.last_rejection=None
+        return {k:v for k,v in self.last_rejection.items() if k!='context'} if self.last_rejection else None
+
     async def request(self,method,path,body=None,headers=None,received_timing=None):
         """Keep browser and server clocks separate; correlate all command trace rows."""
         body=body or {}
@@ -285,7 +313,10 @@ class Service:
         if not isinstance(request_id,str) or not request_id or len(request_id)>128:
             request_id=uuid.uuid4().hex
         intent=body.get('intent_id')
-        context=dict(request_id=request_id,action=str(body.get('action',''))[:80])
+        if body.get('action')!='heartbeat':
+            self._notice_sequence+=1
+            self.last_rejection=None
+        context=dict(request_id=request_id,action=str(body.get('action',''))[:80],notice_sequence=self._notice_sequence)
         if isinstance(intent,str):
             context['intent_id']=intent[:128]
         token=request_trace_context.set(context)
@@ -405,7 +436,7 @@ class Service:
                     self.last_rejection=None
                     return result
                 except Exception as exc:
-                    self.last_rejection=dict(message=str(exc),action='arm',at=time.time())
+                    self._record_rejection(str(exc),'arm')
                     raise
             if path=='/api/inject':
                 if not isinstance(self.transport,Simulator):
@@ -441,17 +472,18 @@ class Service:
                         self.connection_error=''
                 if self.manual_active:
                     if action not in ('stop','estop'):
-                        self.last_rejection=dict(message='手动接管中；点击允许控制结束手动并重新检查，然后重新回零',action=action,at=time.time())
-                        raise LabError(self.last_rejection['message'])
+                        self._record_rejection('手动接管中；结束手动后可继续普通控制，定位需要可信位置参考',action)
+                        raise LabError('手动接管中；结束手动后可继续普通控制，定位需要可信位置参考')
                     self._lock_manual('停止操作已取消手动写；结束手动后才能重新接管',request_stop=False)
                 try:
                     self.trace.add('control_dispatch',server_epoch_s=time.time(),server_monotonic_s=time.monotonic())
                     result=await self.controller.command(body)
                 except Exception as exc:
-                    self.last_rejection=dict(message=str(exc),action=action,at=time.time())
+                    self._record_rejection(str(exc),action)
                     self.trace.add('command_failed',action=action,client=client,error=str(exc))
                     raise
-                self.last_rejection=None
+                if action!='heartbeat' and (request_trace_context.get() or {}).get('notice_sequence',self._notice_sequence)==self._notice_sequence:
+                    self.last_rejection=None
                 self.trace.add('command',action=action,client=client)
                 return dict(ok=True,operation='lift_'+str(action),payload={'state':result['details']},status=result)
         raise LabError('接口不存在',404)
@@ -626,7 +658,7 @@ class Service:
                     if self.manual_active and self.manual_active['epoch']==issued:
                         self.manual_active['last_error']=message
                         self.manual_active['reason']=message
-                    self.last_rejection=dict(message=message,action='manual_write',at=time.time())
+                    self._record_rejection(message,'manual_write')
                     raise LabError(message,503)
             self._monitor_manual()
         self.last_rejection=None

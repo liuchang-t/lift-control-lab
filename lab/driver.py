@@ -432,6 +432,18 @@ class Driver:
         await self.read_unit_parameters()
         return result
 
+    async def read_home_parameters(self):
+        """Read this HOME's inputs once; preserve unrelated cached fields."""
+        result={}
+        for key,address in (('home_offset',0x1010),('max_velocity',0x1017)):
+            result[key]=registers_to_int32_le_word(await self._read_words(address,2))
+        words=await self._read_words(0x1023,7)
+        result['home_method']=words[0]
+        for index,key in enumerate(('home_speed','home_creep_speed','home_acceleration')):
+            result[key]=registers_to_int32_le_word(words[1+index*2:3+index*2])
+        self.parameters.update(result)
+        return result
+
     async def preflight(self):
         await self.read_input_config(refresh=True)
         result = {}
@@ -534,6 +546,16 @@ class Driver:
         checkpoint()
         self.jog_last_sent = time.monotonic()
 
+    async def sample_startup(self):
+        # Publish real startup reads before START; no fabricated freshness or
+        # duplicate bus acquisition when ordinary polling is intentionally paused.
+        started=time.monotonic()
+        sample=await self.sample()
+        observer=getattr(self,'startup_observer',None)
+        if observer is not None:
+            await observer(sample,started)
+        return sample
+
     async def start(self, mode, speed, target, direction, checkpoint):
         if mode == 'pv':
             return await self.start_jog(speed, direction, checkpoint)
@@ -550,10 +572,11 @@ class Driver:
 
         await step(self.require_units)
         await step(self.read_input_config, True)
-        first = await step(self.sample)
-        second = await step(self.sample)
+        first = await step(self.sample_startup)
+        second = dict(first, **(await step(self.read_stop_feedback)))
         if abs(first['speed_rpm']) > 1 or abs(second['speed_rpm']) > 1 or abs(first['position_feedback']-second['position_feedback']) > 20:
             raise LabError('当前尚未静止，请先停止再定位')
+        cleaned = False
         if self.bus_enable_owned or second['di3_logic']==1:
             cleaned = await step(self.release_bus_enable, checkpoint, True)
             if cleaned is False:
@@ -564,7 +587,7 @@ class Driver:
             await step(self.jog_command, 65, checkpoint)
             self.jog_running = False
         self.jog_context = False
-        sample = await step(self.sample)
+        sample = await step(self.sample_startup) if cleaned else second
         self.require_pp_inputs(sample, direction)
         if speed <= 0:
             raise LabError('PP速度必须大于0')
@@ -590,7 +613,7 @@ class Driver:
         # A lost enable ACK still leaves a bus S-ON request to clean up.
         self.bus_enable_owned = True
         await step(self._write_register, 0x0307, 1)
-        sample = await step(self.sample)
+        sample = await step(self.sample_startup)
         self.require_pp_inputs(sample, direction)
         if sample['di3_logic'] != 1:
             raise LabError('PP使能给定已改变')
@@ -605,10 +628,13 @@ class Driver:
             checkpoint()
             await self._check_block(address,count)
             checkpoint()
-        # Refresh only PP runtime settings after potentially lengthy cleanup.
-        # Mode/target/speed are then replaced and independently read back.
-        values=await self._check_block(0x1017,10)
+        # Establish this request's runtime baseline from current device values.
+        # Historical speed/ramps may have reset while disconnected. Configured
+        # values are written and actually read back below before START; unset
+        # ramps and the maximum velocity retain their freshly observed values.
+        values=await self._read_words(0x1017,10)
         checkpoint()
+        self.expected_words.update({0x1017+i:value for i,value in enumerate(values)})
         for index,key in enumerate(('max_velocity','pp_speed','acceleration','deceleration','emergency_deceleration')):
             self.parameters[key]=registers_to_int32_le_word(values[index*2:index*2+2])
         return self.parameters['max_velocity']
@@ -634,7 +660,7 @@ class Driver:
             return result
         await step(self.require_units)
         await step(self.read_input_config, True)
-        sample=await step(self.sample)
+        sample=await step(self.sample_startup)
         reason=home_blocked(sample)
         if reason:
             raise LabError(reason)
@@ -644,10 +670,10 @@ class Driver:
             raise LabError('HOME要求DI3功能1且当前物理电平为高；不自动替换接线或功能')
         if sample['eeprom_write']!=0:
             raise LabError('P0C-13 非0，拒绝写入回零参数')
-        again=await step(self.sample)
+        again=await step(self.read_stop_feedback)
         if abs(sample['speed_rpm'])>1 or abs(again['speed_rpm'])>1 or abs(sample['position_feedback']-again['position_feedback'])>20:
             raise LabError('当前尚未静止，请先停止再回零')
-        params=self.config.home_parameters(await step(self.read_parameters))
+        params=self.config.home_parameters(await step(self.read_home_parameters))
         if params['home_offset']!=self.config.home_reference_pulse or any(params[k]<=0 for k in ('home_speed','home_creep_speed','home_acceleration')):
             raise LabError('HOME原点偏移、速度或加速度配置无效')
         if max(params['home_speed'],params['home_creep_speed'])>params['max_velocity']:
@@ -669,13 +695,14 @@ class Driver:
         self.expected_words.update({0x1023+i:v for i,v in enumerate(words)})
         self.home_enable_owned=True  # ACK loss also requires S-ON cleanup.
         await step(self._write_register,0x0307,1)
-        sample=await step(self.sample)
+        sample=await step(self.sample_startup)
         reason=home_blocked(sample)
         if reason or self.force_status()['selection']!=0 or sample['di3_function']!=1 or sample['di3_logic']!=1 or not (sample['di_monitor']&4):
             raise LabError(reason or 'HOME使能给定或物理DI配置改变')
         self.home_start_sample=sample
         triggered()
         await step(self.wire.write_register,0x0D08,128)
+        return params
 
     async def wait_home_di3(self, expected, checkpoint):
         deadline=time.monotonic()+self.config.di_wait_timeout_s

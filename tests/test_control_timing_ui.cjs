@@ -3,7 +3,7 @@ const fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync('web/app.js','utf8');
 let sequence=0;const requests=[];
 const context=vm.createContext({sessionStorage:{},crypto:{randomUUID:()=>`request-${++sequence}`},Date,performance,
-  document:{getElementById(){}},fetch:async(path,options)=>{requests.push({path,options,body:JSON.parse(options.body)});return{ok:true,json:async()=>({ok:true})};}});
+  document:{getElementById(){return {}; }},fetch:async(path,options)=>{requests.push({path,options,body:JSON.parse(options.body)});return{ok:true,json:async()=>({ok:true})};}});
 vm.runInContext(source.slice(0,source.indexOf('function click('))+source.slice(source.indexOf('function browserTiming('),source.indexOf('function bindHold(')),context);
 vm.runInContext('connection.connected=true',context);
 (async()=>{

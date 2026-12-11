@@ -14,7 +14,7 @@ def build_readiness(service, client):
         return dict(summary=summary, checks=[dict(id='connection', label='连接已建立', ok=False, detail='选择或修改参数不会自动连接；参数在下一次连接时生效。')],
                     actions=[] if busy else [dict(id='connect',label='连接',enabled=True,reason='')],
                     steps=steps, can_move=False, manual=False,
-                    last_rejection=getattr(service,'last_rejection',None))
+                    last_rejection=service.current_rejection())
     ctrl = service.controller
     snapshot = ctrl.snapshot()
     data = snapshot['details']
@@ -157,9 +157,7 @@ def build_readiness(service, client):
         summary = ('仅允许条件明确的反向脱离' if directional else
                    '可以进行正常控制' if base and trusted and not code and (pp_ok or pv_ok) else
                    '操作条件未齐，请按以下步骤恢复')
-    rejection = getattr(service, 'last_rejection', None)
-    if rejection and online and valid_di and not upper and not lower and '物理限位禁止该方向' in rejection.get('message',''):
-        rejection = None
+    rejection = service.current_rejection()
     if rejection:
         message = rejection.get('message', '')
         hint = None
